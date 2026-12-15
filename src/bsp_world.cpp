@@ -502,6 +502,33 @@ std::vector<uint64_t> textureHashes(const std::string &name, uint32_t frame = 0)
   return hashes;
 }
 
+// Dev aid (OPENREMIX_PROXY_DUMP_KEYS=1): a static prop part's mesh key, once,
+// to bin/replacement_keys.txt as remix_output's draws' keys ('P').
+void noteBspKey(uint64_t key) {
+  static const bool dump = [] {
+    char v[8] = {};
+    return GetEnvironmentVariableA("OPENREMIX_PROXY_DUMP_KEYS", v, sizeof(v)) && v[0] == '1';
+  }();
+  if (!dump || !key)
+    return;
+  static std::mutex lock;
+  static std::unordered_set<uint64_t> seen;
+  std::lock_guard<std::mutex> guard(lock);
+  if (!seen.insert(key).second)
+    return;
+  wchar_t path[MAX_PATH] = {};
+  HMODULE self = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                     reinterpret_cast<LPCWSTR>(&noteBspKey), &self);
+  GetModuleFileNameW(self, path, MAX_PATH);
+  std::wstring file(path);
+  file = file.substr(0, file.find_last_of(L"\\/") + 1) + L"replacement_keys.txt";
+  if (FILE *f = _wfopen(file.c_str(), L"a")) {
+    fprintf(f, "P %016llX\n", static_cast<unsigned long long>(key));
+    fclose(f);
+  }
+}
+
 // rtx.conf's categories of a material's base texture, by its hashes
 // (candidates). Half-Life 2 RTX's rtx.conf lists the textures' XXH64 hashes
 // (remix_output's meshKeyTextureHash): those are looked up as well.
@@ -509,12 +536,10 @@ uint32_t textureCategories(const std::string &baseTexture, const std::vector<uin
   uint32_t found = 0;
   for (uint64_t h : candidates)
     found |= categories::lookup(h);
-#if defined(PROXY_GAME_HL2RTX)
-  if (!baseTexture.empty())
+  if (hl2rtxHashes() && !baseTexture.empty())
     for (const bool engine : {false, true})
       for (uint64_t h : textureHashes(vtfPath(baseTexture), engine, true))
         found |= categories::lookup(h);
-#endif
   return found;
 }
 
@@ -1187,6 +1212,7 @@ struct World {
   uint64_t replayedFrames = 0;
   uint32_t recordings = 0;
   uint32_t styledLights = 0, skyboxLights = 0, otherLights = 0, surfaceLights = 0;
+  uint32_t hl2rtxLightKeys = 0; // lights keyed as Half-Life 2 RTX's mod has them (hl2rtxLightKey)
   uint32_t unsealedLights = 0, sealedLights = 0; // unsealLights
   std::string unsealExamples;
   uint32_t styleDrivenLights = 0; // of lights: scaled by their lightstyle
@@ -1465,6 +1491,14 @@ int litMaterial(int material);
 int areaAt(const float p[3]);
 namespace {
 
+// A model's VTX. Half-Life 2 RTX's engine draws models from .sw.vtx (the
+// software strips, ordered otherwise than .dx90.vtx's): its mod's keys are
+// those draws', so with its keys (game.h hl2rtxHashes) that file is read
+// where there is one.
+bool readModelStrips(const std::string &base, std::vector<uint8_t> &vtx) {
+  return (hl2rtxHashes() && fs::read(base + ".sw.vtx", vtx)) || fs::read(base + ".dx90.vtx", vtx);
+}
+
 // A static prop's model: body 0 of every body part at LOD 0, a part per VTX
 // strip (vertices in strip-group order from the VVD, indices rebased), each
 // with the dxvk mesh hash of the engine's draw of it. lit: the model is a
@@ -1472,7 +1506,7 @@ namespace {
 bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit = false) {
   std::vector<uint8_t> mdl, vvd, vtx;
   const std::string base = path.substr(0, path.size() - 4);
-  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) || !fs::read(base + ".dx90.vtx", vtx) ||
+  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) || !readModelStrips(base, vtx) ||
       mdl.size() < 240 || vvd.size() < 64 || vtx.size() < 36)
     return false;
   // studiohdr_t
@@ -1618,33 +1652,27 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
       // Without a texture hash (format the proxy does not upload) the part
       // still draws, with the default material.
       const auto &candidates = g_world.materials[material].candidates;
-#if defined(PROXY_GAME_HL2RTX)
       // Half-Life 2 RTX's mesh keys hold the texture's XXH64 hash
       // (remix_output's meshKeyTextureHash), read once a material.
       static std::unordered_map<uint64_t, uint64_t> legacyKeys;
-      uint64_t textureHash = 0;
-      if (!candidates.empty()) {
+      uint64_t textureHash = candidates.empty() ? 0 : candidates[0];
+      if (hl2rtxHashes() && !candidates.empty()) {
         auto [it, added] = legacyKeys.try_emplace(candidates[0], 0);
         if (added)
           it->second = textureReplacementHash(g_world.materials[material].baseTexture, candidates[0]);
         textureHash = it->second ? it->second : candidates[0];
       }
-      const uint64_t alternateTextureHash = 0;
-#else
-      const uint64_t textureHash = candidates.empty() ? 0 : candidates[0];
       // The other games' mods may hold either hash (Garry's Mod: the
       // compatibility mod's captures and Half-Life 2 RTX's mounted mod use
       // XXH64): the XXH64 one makes the part's alternate key
-      // (remixapi_InstanceReplacementKeysEXT), read once a material.
-      static std::unordered_map<uint64_t, uint64_t> legacyKeys;
+      // (remixapi_InstanceReplacementKeysEXT).
       uint64_t alternateTextureHash = 0;
-      if (!candidates.empty() && modsDirectoryExists()) {
+      if (!hl2rtxHashes() && !candidates.empty() && modsDirectoryExists()) {
         auto [it, added] = legacyKeys.try_emplace(candidates[0], 0);
         if (added)
           it->second = textureReplacementHash(g_world.materials[material].baseTexture, candidates[0]);
         alternateTextureHash = it->second;
       }
-#endif
       const size_t vtxMesh = vtxMeshOffset + size_t(m) * 9;
       const int32_t numGroups = i32(vtx, vtxMesh);
       const size_t groupOffset = vtxMesh + i32(vtx, vtxMesh + 4);
@@ -1735,6 +1763,7 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
           PropPart part;
           part.material = material;
           part.replacementHash = geometry ^ textureHash;
+          noteBspKey(part.replacementHash);
           part.alternateHash =
               alternateTextureHash && alternateTextureHash != textureHash ? geometry ^ alternateTextureHash : 0;
           if (g_world.api->CreateMesh(&info, &part.mesh) != REMIXAPI_ERROR_CODE_SUCCESS) {
@@ -3841,6 +3870,32 @@ struct WorldLight {
 static_assert(sizeof(WorldLight) == 100);
 enum { kEmitSurface = 0, kEmitPoint = 1, kEmitSpot = 2, kEmitSky = 3 };
 
+// Half-Life 2 RTX's mod replaces the map's lights by the key NVIDIA's runtime
+// gives the D3D9 light its engine sets for a point or spot worldlight
+// (WorldLightToMaterialLight: Theta and Phi twice the arc cosines of stopdot
+// and stopdot2, Falloff the exponent; dxvk-remix LightData::createFromPointSpot,
+// its "stable" sphere-light hash: position, a radius of 4, and for a spot its
+// shaping). The recompiled maps keep only dim stand-ins for what the mod's
+// lights (light_<key> in its *_lights.usda) make of them.
+uint64_t hl2rtxLightKey(const WorldLight &w) {
+  const auto cosine = [](float angle) { return float(std::cos(double(angle))); };
+  uint64_t shaping = 0;
+  if (w.type == kEmitSpot) {
+    const float theta = float(2 * std::acos(double(w.stopdot))), phi = float(2 * std::acos(double(w.stopdot2)));
+    const float cone = phi / 2.0f, cosCone = cosine(cone), softness = cosine(theta / 2.0f) - cosine(cone);
+    shaping = XXH64(w.normal, sizeof(w.normal), shaping);
+    shaping = XXH64(&cosCone, sizeof(cosCone), shaping);
+    shaping = XXH64(&softness, sizeof(softness), shaping);
+    shaping = XXH64(&w.exponent, sizeof(w.exponent), shaping);
+  }
+  const float radius = 4.0f;
+  uint64_t key = 0; // RtLightType::Sphere
+  key = XXH64(w.origin, sizeof(w.origin), key);
+  key = XXH64(&radius, sizeof(radius), key);
+  key = XXH64(&key, sizeof(key), shaping);
+  return key ? key : 1;
+}
+
 // The map's static lights (HDR worldlights; LDR when the map has no HDR
 // lighting). Lights with a light style (switchable, flickering) keep it: the
 // renderer scales them by the engine's lightstyle value each frame (without
@@ -3918,6 +3973,10 @@ template <typename InSky> void loadLights(const Bsp &bsp, const InSky &inSky) {
     // map, so after a map change the renderer found the previous map's light
     // cached under that name and went on drawing it in place of the new one.
     l.hash = XXH3_64bits_withSeed(&w, sizeof(w), 0x6c696768745f6273ull ^ (uint64_t(i) * 0x9e3779b97f4a7c15ull)) | 1;
+    if (hl2rtxHashes() && (w.type == kEmitPoint || w.type == kEmitSpot)) {
+      l.hash = hl2rtxLightKey(w);
+      ++g_world.hl2rtxLightKeys;
+    }
     if (styled) {
       l.style = w.style;
       ++g_world.styleDrivenLights;
@@ -6717,6 +6776,137 @@ bool providesLight(int type, const float position[3], const float direction[3]) 
   return false;
 }
 
+bool modelStrips(const std::string &path, std::vector<ModelStrip> &out, bool dx90Bones) {
+  out.clear();
+  std::vector<uint8_t> mdl, vvd, vtx;
+  const std::string base = path.substr(0, path.size() - 4);
+  if (!fs::read(path, mdl) || !fs::read(base + ".vvd", vvd) ||
+      !(dx90Bones ? fs::read(base + ".dx90.vtx", vtx) : readModelStrips(base, vtx)) || mdl.size() < 240 ||
+      vvd.size() < 64 || vtx.size() < 36)
+    return false;
+  // The hardware bone slots' studio bones (dx90Bones), as the strips change them.
+  std::array<int16_t, 256> state;
+  state.fill(-1);
+  // VVD: LOD 0 vertices through the fixup table (as loadPropModel).
+  const int32_t numFixups = i32(vvd, 48), fixupStart = i32(vvd, 52), vertexStart = i32(vvd, 56);
+  std::vector<uint32_t> vertexMap;
+  if (numFixups > 0) {
+    for (int f = 0; f < numFixups; ++f) {
+      const size_t at = size_t(fixupStart) + size_t(f) * 12;
+      const int32_t lod = i32(vvd, at), source = i32(vvd, at + 4), count = i32(vvd, at + 8);
+      if (lod >= 0 && source >= 0 && count >= 0)
+        for (int32_t v = 0; v < count; ++v)
+          vertexMap.push_back(uint32_t(source + v));
+    }
+  } else {
+    for (int32_t v = 0; v < i32(vvd, 16); ++v)
+      vertexMap.push_back(uint32_t(v));
+  }
+  auto position = [&](uint32_t index) -> const uint8_t * {
+    if (index >= vertexMap.size())
+      return nullptr;
+    const size_t at = size_t(vertexStart) + size_t(vertexMap[index]) * 48 + 16;
+    return at + 12 <= vvd.size() ? vvd.data() + at : nullptr;
+  };
+  const int32_t numBodyParts = i32(mdl, 232), bodyPartIndex = i32(mdl, 236);
+  const int32_t vtxBodyParts = i32(vtx, 28), vtxBodyPartOffset = i32(vtx, 32);
+  for (int b = 0; b < numBodyParts && b < vtxBodyParts; ++b) {
+    const size_t bodyPart = size_t(bodyPartIndex) + size_t(b) * 16; // mstudiobodyparts_t
+    const int32_t numModels = i32(mdl, bodyPart + 4);
+    const size_t vtxBody = size_t(vtxBodyPartOffset) + size_t(b) * 8;
+    const int32_t vtxModels = i32(vtx, vtxBody);
+    for (int k = 0; k < numModels && k < vtxModels; ++k) {
+      const size_t model = bodyPart + i32(mdl, bodyPart + 12) + size_t(k) * 148; // mstudiomodel_t
+      const int32_t numMeshes = i32(mdl, model + 72);
+      const size_t meshIndex = model + i32(mdl, model + 76);
+      const int32_t modelVertex = i32(mdl, model + 84) / 48;
+      const size_t vtxModel = vtxBody + i32(vtx, vtxBody + 4) + size_t(k) * 8;
+      if (i32(vtx, vtxModel) < 1)
+        continue;
+      const size_t vtxLod = vtxModel + i32(vtx, vtxModel + 4);
+      const int32_t vtxMeshes = i32(vtx, vtxLod);
+      const size_t vtxMeshOffset = vtxLod + i32(vtx, vtxLod + 4);
+      for (int m = 0; m < numMeshes && m < vtxMeshes; ++m) {
+        const int32_t meshVertex = i32(mdl, meshIndex + size_t(m) * 116 + 12);
+        const size_t vtxMesh = vtxMeshOffset + size_t(m) * 9;
+        const int32_t numGroups = i32(vtx, vtxMesh);
+        const size_t groupOffset = vtxMesh + i32(vtx, vtxMesh + 4);
+        for (int g = 0; g < numGroups; ++g) {
+          const size_t group = groupOffset + size_t(g) * 25;
+          const int32_t numVerts = i32(vtx, group), vertOffset = i32(vtx, group + 4),
+                        numIndices = i32(vtx, group + 8), indexOffset = i32(vtx, group + 12),
+                        numStrips = i32(vtx, group + 16), stripOffset = i32(vtx, group + 20);
+          if (numVerts <= 0 || numIndices <= 0)
+            continue;
+          std::vector<const uint8_t *> positions(static_cast<size_t>(numVerts));
+          bool ok = true;
+          for (int v = 0; v < numVerts && ok; ++v) {
+            uint16_t original = 0;
+            ok = get(vtx, group + vertOffset + size_t(v) * 9 + 4, original) &&
+                 (positions[v] = position(uint32_t(modelVertex + meshVertex + original))) != nullptr;
+          }
+          std::vector<uint16_t> indices(static_cast<size_t>(numIndices));
+          for (int i = 0; i < numIndices && ok; ++i)
+            ok = get(vtx, group + indexOffset + size_t(i) * 2, indices[i]) && indices[i] < numVerts;
+          if (!ok)
+            continue;
+          for (int st = 0; st < numStrips; ++st) {
+            const size_t strip = group + stripOffset + size_t(st) * 27;
+            const int32_t count = i32(vtx, strip), first = i32(vtx, strip + 4);
+            uint8_t flags = 0;
+            get(vtx, strip + 18, flags);
+            // StripHeader_t: its BoneStateChangeHeader_t (hardware slot, studio bone) list.
+            const int32_t changes = i32(vtx, strip + 19), changeOffset = i32(vtx, strip + 23);
+            for (int32_t c = 0; dx90Bones && c < changes && c < 256; ++c) {
+              const size_t change = strip + size_t(changeOffset) + size_t(c) * 8;
+              if (change + 8 > vtx.size())
+                break;
+              const int32_t slot = i32(vtx, change), bone = i32(vtx, change + 4);
+              if (slot >= 0 && slot < 256 && bone >= 0 && bone < 32768)
+                state[size_t(slot)] = int16_t(bone);
+            }
+            if (count < 3 || first < 0 || first + count > numIndices || (flags & 2))
+              continue;
+            const auto begin = indices.begin() + first, end = begin + count;
+            const auto [lo, hi] = std::minmax_element(begin, end);
+            const uint16_t low = *lo, high = *hi;
+            if (low == high)
+              continue;
+            // dxvk::geometryHash of the draw (as loadPropModel's).
+            std::vector<uint16_t> rebased(begin, end);
+            for (auto &i : rebased)
+              i = uint16_t(i - low);
+            const uint64_t indexHash = XXH3_64bits(rebased.data(), rebased.size() * 2);
+            std::vector<uint16_t> referenced(begin, end);
+            std::sort(referenced.begin(), referenced.end());
+            referenced.erase(std::unique(referenced.begin(), referenced.end()), referenced.end());
+            uint64_t positionHash = 0;
+            for (uint16_t i : referenced)
+              positionHash = XXH3_64bits_withSeed(positions[i], 12, positionHash);
+            const uint32_t descriptor[4] = {uint32_t(count), uint32_t(high - low + 1), 3, 0};
+            uint64_t descriptorHash = 0;
+            for (uint32_t field : descriptor)
+              descriptorHash = XXH3_64bits_withSeed(&field, 4, descriptorHash);
+            ModelStrip s;
+            s.indexCount = uint32_t(count);
+            s.vertexCount = uint32_t(high - low + 1);
+            std::memcpy(s.first, positions[*begin], 12);
+            s.geometry = XXH64(&descriptorHash, 8, XXH64(&indexHash, 8, positionHash));
+            if (dx90Bones) {
+              size_t used = state.size();
+              while (used && state[used - 1] < 0)
+                --used;
+              s.bones.assign(state.begin(), state.begin() + used);
+            }
+            out.push_back(std::move(s));
+          }
+        }
+      }
+    }
+  }
+  return !out.empty();
+}
+
 bool providesProp(const float *rows) {
   std::shared_ptr<const PropIndex> index;
   {
@@ -6983,9 +7173,9 @@ void dumpStatistics(FILE *out) {
           g_world.recordings, int(g_world.batchValid || g_world.sceneValid), g_world.sceneInstances.size(), (unsigned long long)g_world.replayedFrames, (unsigned long long)g_world.frames);
   fprintf(out, "   BSP bake inputs: %s; status %d, %zu authored instances, %zu surface charts\n",
           g_world.bakeReason, g_world.bakeStatus, g_world.bakeInstances.size(), g_world.bakeCharts.size());
-  fprintf(out, "   BSP lights: %zu static, %u of them styled, %u surface (texture) lights (left to the engine: styled %u, 3D skybox %u, other types %u)\n",
+  fprintf(out, "   BSP lights: %zu static, %u of them styled, %u surface (texture) lights (left to the engine: styled %u, 3D skybox %u, other types %u); keyed as Half-Life 2 RTX's %u\n",
           g_world.lights.size(), g_world.styleDrivenLights, g_world.surfaceLights, g_world.styledLights,
-          g_world.skyboxLights, g_world.otherLights);
+          g_world.skyboxLights, g_world.otherLights, g_world.hl2rtxLightKeys);
   fprintf(out, "   BSP lights sealed inside static props: %u moved out, %u kept (%s)\n", g_world.unsealedLights,
           g_world.sealedLights, g_world.unsealExamples.c_str());
   fprintf(out,

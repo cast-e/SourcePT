@@ -134,6 +134,23 @@ variants = {
   },
 }
 cross_files = {'x86_64': 'cross/x86_64-w64-mingw32.txt', 'x86': 'cross/i686-w64-mingw32.txt'}
+# HL2VR (Half-Life 2: VR Mod, Source SDK 2013 Singleplayer): a stand-in for the
+# mod's DXVK, deployed as bin/dxvk_d3d9.dll (src/hl2vr/dxvk_d3d9.cpp).
+if game == 'sdk2013sp-x32' or (game == 'all' and cpu == 'x86')
+  shared_library('dxvk_d3d9', 'src/hl2vr/dxvk_d3d9.cpp',
+    name_prefix: '',
+    vs_module_defs: 'src/hl2vr/dxvk_d3d9.def',
+    link_args: link_args,
+  )
+  # Its OpenVR runtime over OpenRemix's OpenXR session through the bridge
+  # (src/hl2vr/openvr_api.cpp), deployed as bin/openvr_api.dll.
+  shared_library('openvr_api', 'src/hl2vr/openvr_api.cpp',
+    include_directories: include_directories('deps/openvr/headers', 'bridge/src'),
+    name_prefix: '',
+    vs_module_defs: 'src/hl2vr/openvr_api.def',
+    link_args: link_args,
+  )
+endif
 proxy_inc = include_directories(remix_inc, sdl_inc, 'deps/xxhash')
 
 if game != 'all'

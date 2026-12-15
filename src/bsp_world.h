@@ -189,6 +189,23 @@ const Occluders &occluders();
 // ignored meshes (the engine still draws those).
 bool providesProp(const float *rows);
 
+// A model's strips at LOD 0 (every body part, body and mesh), each with the
+// dxvk geometry hash of the engine's draw of it as Half-Life 2 RTX's engine
+// makes that draw (the strip group's vertices in VTX order, as static props'
+// keys: loadPropModel): its index count, vertex range, first vertex position.
+struct ModelStrip {
+  uint32_t indexCount = 0, vertexCount = 0;
+  float first[3] = {};
+  uint64_t geometry = 0;
+  // dx90Bones: the studio bone in each hardware bone slot while the strip is
+  // drawn (-1: none set), the bone state changes of it and of every strip
+  // before it in the file, as studiorender loads them one after another.
+  std::vector<int16_t> bones;
+};
+// path: "models/....mdl". False if its files cannot be read. dx90Bones: the
+// strips of .dx90.vtx (what shader engines draw), with their bones.
+bool modelStrips(const std::string &path, std::vector<ModelStrip> &out, bool dx90Bones = false);
+
 // The map's sky_camera (3D skybox origin and scale), if any.
 bool skyCamera(float origin[3], float &scale);
 
