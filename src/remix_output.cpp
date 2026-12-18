@@ -3090,6 +3090,7 @@ const void *videoFrameFor(const Draw &d) {
     frame->versions[i] = planes[i]->version;
   cpu->touch(0, 0, width, height);
   ++cpu->version;
+  g_partialStale.insert(key); // a scene draw's record is rewritten from the copy (refreshPartialTexture)
   return key;
 }
 
@@ -3105,6 +3106,8 @@ void forgetVideoTexture(const void *texture) {
       g_api.FreeUITexture(reinterpret_cast<uintptr_t>(cpu->second.get()));
     g_cpuTextures.erase(cpu);
   }
+  g_partialStale.erase(frame->second.get());
+  g_textures.erase(frame->second.get());
   g_videoFrames.erase(frame);
 }
 #endif
@@ -7597,6 +7600,19 @@ void onDraw(const Draw &d) {
       return onDraw(paint);
     }
   }
+#if defined(PROXY_GAME_PORTAL2)
+  // A film on a surface of the map (a video wall, an elevator's screens): the
+  // picture of its planes stands for the draw's texture (videoFrameFor), a
+  // dynamic texture as a render target's contents are.
+  if (d.texture0 && d.texture0 == d.stageTextures[0])
+    if (const void *frame = videoFrameFor(d)) {
+      Draw film = d;
+      film.texture0 = frame;
+      film.texture1 = nullptr;
+      onDraw(film);
+      return;
+    }
+#endif
   if (d.texture0 && d.texture1 && d.vsConstants && engine_materials::bound().known &&
       nameStarts(engine_materials::bound().shader, "unlittwotexture"))
   {
@@ -9306,8 +9322,20 @@ void onDraw(const Draw &d) {
     char v[8] = {};
     return !(GetEnvironmentVariableA("OPENREMIX_PROXY_PANEL_STACK", v, sizeof(v)) && v[0] == '0');
   }();
+#if defined(PROXY_GAME_PORTAL2)
+  // Portal 2's video walls (vgui_movie_display): over each panel's film the
+  // engine draws its scan lines and two frames (vgui/elevator_video_lines,
+  // _overlay1, _overlay2), quads with normals in the film's plane. Left in
+  // it, they were behind the film, which was stacked: the walls showed the
+  // film alone, pale, without the panels' dark edges. A level has dozens of
+  // panels, four layers each: the stack starts over at each panel (another
+  // placement), or all past the hundredth draw shared the cap's height.
+  const bool panelOverlay = bound.known && nameStarts(engine_materials::currentName(), "vgui/elevator_video_");
+#else
+  const bool panelOverlay = false;
+#endif
   if (stackPanels && d.blend && dynamicDraw && !skinnedDraw && !lifted && inst.bones.empty() && drawIsPerspective() &&
-      d.mainTarget && !findElement(d.elements, D3DDECLUSAGE_NORMAL, 0)) {
+      d.mainTarget && (panelOverlay || !findElement(d.elements, D3DDECLUSAGE_NORMAL, 0))) {
     constexpr float kPanelStep = 0.01f, kPanelRise = 1.0f; // game units
     static uint64_t stackFrame = ~0ull;
     static uint32_t stacked = 0;
@@ -9315,6 +9343,15 @@ void onDraw(const Draw &d) {
       stackFrame = g_frame;
       stacked = 0;
     }
+#if defined(PROXY_GAME_PORTAL2)
+    static float stackedAt[3] = {};
+    if (stackedAt[0] != inst.transform[0][3] || stackedAt[1] != inst.transform[1][3] ||
+        stackedAt[2] != inst.transform[2][3]) {
+      for (int i = 0; i < 3; ++i)
+        stackedAt[i] = inst.transform[i][3];
+      stacked = 0;
+    }
+#endif
     float normal[3] = {inst.transform[0][2], inst.transform[1][2], inst.transform[2][2]};
     const float length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
     if (length > 1e-6f) {

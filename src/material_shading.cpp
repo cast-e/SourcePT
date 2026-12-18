@@ -20,7 +20,8 @@ Shading::Mode shaderMode(const char *shaderName) {
   // Chromium page's material, GetHTMLMaterial). Taken for a lit surface, a
   // page drawn in the world was shaded by the room's light instead of showing
   // as a screen does.
-  if (is("unlitgeneric") || is("unlittwotexture") || is("monitorscreen") || is("sprite") || is("g_premultiplied"))
+  if (is("unlitgeneric") || is("unlittwotexture") || is("monitorscreen") || is("sprite") || is("g_premultiplied") ||
+      is("bik")) // a Bink film: a screen
     return Shading::Unlit;
   if (is("vertexlitgeneric") || is("lightmappedgeneric"))
     return Shading::SelfIllumBaseAlpha;
