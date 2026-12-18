@@ -2724,7 +2724,7 @@ struct ModelBones {
   std::vector<float> rows;
 };
 std::mutex g_modelBonesLock;
-std::array<ModelBones, 2048> g_modelBones;
+std::array<ModelBones, 2048> g_modelBoneRing;
 uint32_t g_modelBonesTicket = 0;
 
 void takeModelBones(uint32_t ticket) {
@@ -2732,7 +2732,7 @@ void takeModelBones(uint32_t ticket) {
   if (!ticket)
     return;
   std::lock_guard<std::mutex> lock(g_modelBonesLock);
-  const auto &slot = g_modelBones[ticket % g_modelBones.size()];
+  const auto &slot = g_modelBoneRing[ticket % g_modelBoneRing.size()];
   if (slot.ticket == ticket)
     g_markerBones = slot.rows;
 }
@@ -13640,7 +13640,7 @@ uint32_t storeModelBones(const float *rows, uint32_t bones) {
   std::lock_guard<std::mutex> lock(g_modelBonesLock);
   if (++g_modelBonesTicket == 0)
     ++g_modelBonesTicket;
-  auto &slot = g_modelBones[g_modelBonesTicket % g_modelBones.size()];
+  auto &slot = g_modelBoneRing[g_modelBonesTicket % g_modelBoneRing.size()];
   slot.ticket = g_modelBonesTicket;
   slot.rows.assign(rows, rows + size_t(bones) * 12);
   return slot.ticket;
