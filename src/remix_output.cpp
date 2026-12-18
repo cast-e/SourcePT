@@ -2184,6 +2184,9 @@ namespace {
 
 struct Instance {
   remixapi_MeshHandle mesh;
+  // A cached mesh's name (g_meshes' key; 0: none): what it is again when it
+  // is built anew after it aged out of the cache, as its handle is not.
+  uint64_t meshKey = 0;
   remixapi_MaterialHandle material;
   const void *texture0; // sky variant material
   remixapi_InstanceInfoBlendEXT blend;
@@ -8632,6 +8635,8 @@ void onDraw(const Draw &d) {
 
   Instance inst;
   inst.mesh = mesh;
+  // (Not of a mesh named by its contents of the frame: a deforming model's.)
+  inst.meshKey = transientDraw || dynamicModel || flex != 0 ? 0 : hash;
   // A rigid mesh's bone (buildMesh: 1 | bone << kRigidBoneShift).
   const uint32_t rigidBone = boneCount >> kRigidBoneShift;
   boneCount &= (1u << kRigidBoneShift) - 1;
@@ -10240,7 +10245,10 @@ void onPresent() {
     // cached mesh takes over the id of the nearest instance of that mesh in
     // the previous frames (root bone or transform translation, within 64
     // units); the rest get new ids. Instances not drawn are remembered for
-    // kTrackedKeep frames: a prop that leaves the view (Source's culling) and
+    // kTrackedKeep frames (minutes: 600 were four seconds at 150 frames a
+    // second, and a co-op map's props came back as new ones all the time,
+    // each a rebuild of the runtime's dynamic lights): a prop that leaves the
+    // view (Source's culling) and
     // comes back keeps its id, and with it the runtime's light tree slots of
     // its emissive triangles (a new id rebuilt part of the tree, ~30 ms with
     // a pile of emissive props at the edge of the view, every frame).
@@ -10250,7 +10258,7 @@ void onPresent() {
       bool taken;
       uint32_t age; // frames since it was drawn
     };
-    constexpr uint32_t kTrackedKeep = 600;
+    constexpr uint32_t kTrackedKeep = 36000;
     static std::unordered_map<uint64_t, std::vector<Tracked>> tracked;
     static uint64_t nextTrackedId = 1;
     std::unordered_map<uint64_t, std::vector<Tracked>> nextTracked;
@@ -10620,7 +10628,10 @@ void onPresent() {
           position[r] = inst.bones.empty() ? inst.transform[r][3] : inst.bones[0].matrix[r][3];
         // (A portal view's instance is the main view's when it comes into
         // view there: one identity.)
-        const uint64_t group = fnv(&inst.mesh, sizeof(inst.mesh), uint64_t(role == Role::Portal ? Role::Main : role) + 1);
+        // (By the mesh's name where it has one: its handle is another once
+        // the mesh aged out of the cache and was built again.)
+        const uint64_t named = inst.meshKey ? inst.meshKey : uint64_t(reinterpret_cast<uintptr_t>(inst.mesh));
+        const uint64_t group = fnv(&named, sizeof(named), uint64_t(role == Role::Portal ? Role::Main : role) + 1);
         identity.instanceId = trackedId(group, position);
         identity.classification = REMIXAPI_INSTANCE_DYNAMIC_EXT;
       }
