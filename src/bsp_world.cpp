@@ -806,6 +806,11 @@ struct Material {
   engine_materials::Shading shading;
   std::vector<uint64_t> maskCandidates;
   bool maskDropped = false; // the mask was never uploaded: lit instead
+  // Shown without a map the engine has not uploaded yet (maskDropped,
+  // blendDropped), and still asked for whole (submit); completed: the times
+  // it was exchanged for the whole material (a mesh with it is rebuilt).
+  bool provisional = false;
+  uint32_t completed = 0;
   uint32_t categories = 0;
   bool alphaTest = false, modulate = false, blended = false;
   bool additive = false; // an overlay's $additive (a glow painted on a wall)
@@ -4148,6 +4153,24 @@ std::vector<Leaf> leafsOf(const Bsp &bsp) {
   return out;
 }
 
+// The last load's steps and what each took (loadTimings).
+std::string g_loadTimings;
+LARGE_INTEGER g_loadLap{};
+void loadLap(const char *step) {
+  LARGE_INTEGER now, frequency;
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&frequency);
+  if (step) {
+    char text[96];
+    std::snprintf(text, sizeof(text), "%s%s %.0f", g_loadTimings.empty() ? "" : ", ", step,
+                  double(now.QuadPart - g_loadLap.QuadPart) * 1000 / double(frequency.QuadPart));
+    g_loadTimings += text;
+  } else {
+    g_loadTimings.clear();
+  }
+  g_loadLap = now;
+}
+
 bool build(const Bsp &bsp) {
   const auto [planes, planeCount] = bsp.lump<Plane>(kPlanes);
   const auto [vertexes, vertexCount] = bsp.lump<std::array<float, 3>>(kVertexes);
@@ -4451,6 +4474,7 @@ bool build(const Bsp &bsp) {
     return false;
   };
 
+  loadLap("setup");
   // The world's faces, then those of the func_lod brushes.
   std::vector<int32_t> faceList;
   for (int32_t f = world.firstFace; f < world.firstFace + world.numFaces && size_t(f) < faceCount; ++f)
@@ -4888,6 +4912,7 @@ bool build(const Bsp &bsp) {
       ++g_world.faces;
     }
   }
+  loadLap("world faces");
   // Brush entities' models: their opaque faces in model space, one group per
   // draw state, placed where the engine draws the entity (takeBrushEntity,
   // placeBrushEntities). Translucent faces stay the engine's (it draws them
@@ -5009,12 +5034,18 @@ bool build(const Bsp &bsp) {
     g_world.brushTranslucentFaces += translucent;
     g_world.brushModels[index] = std::move(brush);
   }
+  loadLap("brush entities");
   loadProps(bsp, inSky);
+  loadLap("props");
   loadOverlays(bsp, inSky);
+  loadLap("overlays");
   loadLights(bsp, inSky);
+  loadLap("lights");
   unsealLights(bsp);
+  loadLap("unsealing lights");
   // After unsealLights: a light is never sealed in a tuft of grass.
   loadDetail(bsp, inSky);
+  loadLap("detail props");
   return !g_world.groups.empty();
 }
 
@@ -5310,6 +5341,7 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
     sendPartition(nullptr);
     return false;
   }
+  loadLap(nullptr);
   ensureFileSystem();
   Bsp bsp;
   // A loose map file, else through the file system (workshop addons, etc.).
@@ -5333,6 +5365,7 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
       std::fprintf(stderr, "Cubemap authoring unavailable: %s\n", error.what());
     }
   }
+  loadLap("file");
   sendPartition(&bsp);
   parseDetailMaterial(bsp); // with the BSP world or without it
   if (!enabled) {
@@ -5343,6 +5376,7 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
   fs::setPakfile(pak ? std::vector<uint8_t>(pak, pak + pakBytes) : std::vector<uint8_t>());
   g_world.map = lower(mapName);
   invalidateBakeScene();
+  loadLap("partition and pakfile");
   g_active = build(bsp);
   g_inactiveReason = g_active ? "" : "the map's lumps are missing or of other versions";
   char reflectionHints[8] = {};
@@ -5403,10 +5437,13 @@ bool load(const remixapi_Interface &api, const std::string &requestedMap, LoadOp
     }
   }
   fs::setPakfile({});
+  loadLap("indices and sky");
   if (!g_active)
     g_world = World{};
   return g_active;
 }
+
+const std::string &loadTimings() { return g_loadTimings; }
 
 bool active() { return g_active; }
 
@@ -6023,52 +6060,75 @@ void submit(MaterialLookup lookup, const float *eye) {
   // load, as a rule): every frame at first, then twice a second.
   if (bindingsChanged || frame < 600 || frame % 30 == 0)
     for (auto &m : g_world.materials) {
-      if (m.resolved || m.requiresOwned)
+      if (m.requiresOwned || (m.resolved && !m.provisional))
         continue;
-      // A mask the engine never uploads (a format the proxy does not take)
-      // must not keep the surface untextured: lit after ten seconds.
-      // (A PBR conversion waits for its maps as well.)
-      auto shading = m.shading;
-      if (m.maskDropped) {
-        shading.mode = engine_materials::Shading::Lit;
-        shading.pbr = {};
-        shading.mask.clear();
+      // Shown without a map for 600 frames: it stays so.
+      if (m.provisional && frame >= 600) {
+        m.provisional = false;
+        continue;
       }
-      const bool emissive = shading.mode != engine_materials::Shading::Lit || shading.pbr.active;
-      const bool variant = emissive || shading.reflectionReceiverKey;
-      // A blend mask the engine never uploads: blended by vertex alpha alone
-      // after ten seconds.
+      using engine_materials::Shading;
       BlendMask blend = m.blendMask;
       blend.candidates = &m.blendMaskCandidates;
-      const BlendMask *modulated = m.blendMaskCandidates.empty() || m.blendDropped ? nullptr : &blend;
-      for (uint64_t h : m.candidates) {
-        auto ref = lookup(h, variant ? &shading : nullptr, &m.maskCandidates, m.pointSample, modulated);
-        if (!ref.handle && emissive && frame >= 600) {
-          auto fallback = shading;
-          fallback.mode = engine_materials::Shading::Lit;
-          fallback.pbr = {};
-          fallback.mask.clear();
-          ref = lookup(h, fallback.reflectionReceiverKey ? &fallback : nullptr, nullptr, m.pointSample, modulated);
-          if (ref.handle) m.maskDropped = true;
-        }
-        if (!ref.handle && modulated && frame >= 600) {
-          ref = lookup(h, variant ? &shading : nullptr, &m.maskCandidates, m.pointSample, nullptr);
-          if (!ref.handle && emissive) {
-            auto fallback = shading;
-            fallback.mode = engine_materials::Shading::Lit;
-            fallback.pbr = {};
-            fallback.mask.clear();
-            ref = lookup(h, fallback.reflectionReceiverKey ? &fallback : nullptr, nullptr, m.pointSample, nullptr);
-            if (ref.handle) m.maskDropped = true;
-          }
-          if (ref.handle) m.blendDropped = true;
-        }
-        if (ref.handle) {
-          if (ref.handle != m.ref.handle) ++g_world.submitVersion;
-          m.ref = std::move(ref);
-          m.resolved = true;
+      // A material found with its base texture alone before (maskDropped,
+      // blendDropped) is asked for so again, unless it may still be completed.
+      auto lit = m.shading;
+      lit.mode = Shading::Lit;
+      lit.pbr = {};
+      lit.mask.clear();
+      const Shading &shading = m.maskDropped && !m.provisional ? lit : m.shading;
+      const bool emissive = shading.mode != Shading::Lit || shading.pbr.active;
+      const bool variant = emissive || shading.reflectionReceiverKey;
+      const BlendMask *modulated =
+          m.blendMaskCandidates.empty() || (m.blendDropped && !m.provisional) ? nullptr : &blend;
+      MaterialRef ref;
+      for (uint64_t h : m.candidates)
+        if ((ref = lookup(h, variant ? &shading : nullptr, &m.maskCandidates, m.pointSample, modulated)).handle)
           break;
+      if (ref.handle) {
+        // Complete: a material shown without a map until now is exchanged.
+        if (ref.handle != m.ref.handle) ++g_world.submitVersion;
+        if (m.provisional) {
+          m.maskDropped = m.blendDropped = m.provisional = false;
+          ++m.completed;
         }
+        m.ref = std::move(ref);
+        m.resolved = true;
+        continue;
+      }
+      if (m.resolved)
+        continue;
+      // A map the engine has not uploaded (a mask, a blend mask, a PBR
+      // conversion's maps; a format the proxy does not take, or one the game's
+      // settings leave out: Portal 2's normal maps) must not keep the surface
+      // untextured: it is shown lit with its base texture at once, and
+      // completed if the map comes within 600 frames. (It waited those 600
+      // frames untextured: the map's surfaces white for seconds.)
+      bool maskDropped = false, blendDropped = false;
+      for (uint64_t h : m.candidates) {
+        if (emissive) {
+          ref = lookup(h, lit.reflectionReceiverKey ? &lit : nullptr, nullptr, m.pointSample, modulated);
+          maskDropped = ref.handle != nullptr;
+        }
+        if (!ref.handle && modulated) {
+          ref = lookup(h, variant ? &shading : nullptr, &m.maskCandidates, m.pointSample, nullptr);
+          maskDropped = false;
+          if (!ref.handle && emissive) {
+            ref = lookup(h, lit.reflectionReceiverKey ? &lit : nullptr, nullptr, m.pointSample, nullptr);
+            maskDropped = ref.handle != nullptr;
+          }
+          blendDropped = ref.handle != nullptr;
+        }
+        if (ref.handle)
+          break;
+      }
+      if (ref.handle) {
+        if (ref.handle != m.ref.handle) ++g_world.submitVersion;
+        m.ref = std::move(ref);
+        m.resolved = true;
+        m.maskDropped = maskDropped;
+        m.blendDropped = blendDropped;
+        m.provisional = frame < 600;
       }
     }
   // Meshes are built when their materials are known (or after a grace
@@ -6076,7 +6136,7 @@ void submit(MaterialLookup lookup, const float *eye) {
   auto build = [&](auto &group, bool resolvedOnly = false) {
     uint32_t resolved = 0;
     for (auto &[index, geometry] : group.surfaces)
-      resolved += g_world.materials[index].resolved;
+      resolved += g_world.materials[index].resolved + g_world.materials[index].completed;
     if (group.mesh && resolved == group.builtResolved)
       return;
     // resolvedOnly (second layers): a sheet without its texture would paint
@@ -6125,7 +6185,7 @@ void submit(MaterialLookup lookup, const float *eye) {
     for (auto &[key, group] : brush.groups) {
       uint32_t resolved = 0;
       for (auto &[material, geometry] : group.surfaces)
-        resolved += g_world.materials[material].resolved;
+        resolved += g_world.materials[material].resolved + g_world.materials[material].completed;
       rebuild |= group.mesh && resolved != group.builtResolved;
     }
     if (rebuild)

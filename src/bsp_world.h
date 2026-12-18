@@ -76,6 +76,8 @@ struct LoadOptions {
   }
 };
 bool load(const remixapi_Interface &api, const std::string &mapName, LoadOptions options = {});
+// Where the last load's time went, by step (milliseconds), for the diagnostics log.
+const std::string &loadTimings();
 struct SkyboxFace {
   uint32_t width = 0, height = 0;
   std::vector<uint8_t> rgba;

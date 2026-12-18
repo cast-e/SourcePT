@@ -1387,6 +1387,80 @@ NamedTexture &namedTexture(const std::string &name, uint32_t frame = 0) {
   return it->second;
 }
 
+#if defined(PROXY_GAME_PORTAL2)
+// Textures the proxy reads from the game's files: the maps of a PBR
+// conversion the engine does not upload. Portal 2 runs without bump mapping
+// (x86_engine: mat_fastnobump, gpu_level 0) and loads no normal map, so no
+// surface of the map had one, and a material waiting for one stayed
+// untextured (bsp_world submit). By name; a null record: the file gave no
+// picture. Kept from map to map until they hold kFileTextureBytes
+// (forgetFileTextures). g_textureLock.
+std::unordered_map<std::string, std::shared_ptr<RemixTexture>> g_fileTextures;
+uint64_t g_fileTextureBytes = 0;
+constexpr uint64_t kFileTextureBytes = 512ull << 20;
+
+// The runtime texture's hash of `name`'s file (0: none), made at the first
+// call. Caller holds g_textureLock. Render thread.
+uint64_t fileTextureHash(const std::string &name) {
+  if (name.empty())
+    return 0;
+  const auto known = g_fileTextures.find(name);
+  if (known != g_fileTextures.end())
+    return known->second ? known->second->hash : 0;
+  auto &slot = g_fileTextures[name];
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> bgra;
+  if (!bsp::textureRgba(name, width, height, bgra) || !width || !height || bgra.empty())
+    return 0;
+  for (size_t i = 0; i + 3 < bgra.size(); i += 4)
+    std::swap(bgra[i], bgra[i + 2]);
+  const uint64_t contentHash = dxvk::textureHash(bgra.data(), bgra.size());
+  if (const auto found = g_texturesByHash.find(contentHash); found != g_texturesByHash.end())
+    if (auto existing = found->second.lock()) {
+      slot = std::move(existing);
+      return slot->hash;
+    }
+  auto t = std::make_shared<RemixTexture>();
+  t->hash = contentHash ? contentHash : 1;
+  t->width = width;
+  t->height = height;
+  remixapi_TextureInfoGenerateMipsEXT mips = {};
+  mips.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_GENERATE_MIPS_EXT;
+  mips.generate = true;
+  remixapi_TextureInfo info = {};
+  info.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_INFO;
+  info.pNext = &mips;
+  info.hash = t->hash;
+  info.width = width;
+  info.height = height;
+  info.depth = 1;
+  info.mipLevels = 1;
+  info.format = REMIXAPI_FORMAT_B8G8R8A8_SRGB; // as the engine's uploads (textureLayout)
+  info.data = bgra.data();
+  info.dataSize = bgra.size();
+  if (g_api.CreateTexture(&info, &t->texture) != REMIXAPI_ERROR_CODE_SUCCESS)
+    return 0;
+  ++g_stats.textures;
+  g_fileTextureBytes += bgra.size() + bgra.size() / 3;
+  g_texturesByHash[contentHash] = t;
+  slot = std::move(t);
+  return slot->hash;
+}
+
+// At a map's load: the files' textures are let go once they hold too much
+// (those still wanted are read again).
+void forgetFileTextures() {
+  std::unordered_map<std::string, std::shared_ptr<RemixTexture>> released;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    if (g_fileTextureBytes < kFileTextureBytes)
+      return;
+    released.swap(g_fileTextures);
+    g_fileTextureBytes = 0;
+  }
+}
+#endif
+
 uint64_t maskTextureHash(const std::string &name, bool count = true, uint32_t frame = 0) {
   NamedTexture &mask = namedTexture(name, frame);
   if (mask.candidates.empty()) {
@@ -1633,7 +1707,11 @@ PbrMaps pbrMapsFor(const RemixTexture &t, const engine_materials::Shading &s, bo
       return 0;
     if (name == s.base)
       return t.hash;
-    const uint64_t hash = maskTextureHash(name, false);
+    uint64_t hash = maskTextureHash(name, false);
+#if defined(PROXY_GAME_PORTAL2)
+    if (!hash)
+      hash = fileTextureHash(name);
+#endif
     if (!hash && complete)
       *complete = false;
     return hash;
@@ -4886,6 +4964,7 @@ bool loadMap(const char *name) {
   resetSky(name);
 #ifdef PROXY_GAME_PORTAL2
   portal2::reset(g_api);
+  forgetFileTextures();
 #endif
 #ifdef PROXY_GAME_SFM
   sfm_hold::drop(); // the scene kept for the frames without one was the previous map's
@@ -4893,7 +4972,12 @@ bool loadMap(const char *name) {
   diag::stage("Map lifecycle: %s", name && *name ? name : "unload");
   bsp::LoadOptions options;
   options.lightStylesAvailable = engine_lights::stylesActive();
-  return bsp::load(g_api, name ? name : "", options);
+  const ULONGLONG began = GetTickCount64();
+  const bool loaded = bsp::load(g_api, name ? name : "", options);
+  if (name && *name)
+    diag::stage("BSP world of %s: %s in %llu ms: %s", name, loaded ? "loaded" : "not loaded",
+                static_cast<unsigned long long>(GetTickCount64() - began), bsp::loadTimings().c_str());
+  return loaded;
 }
 
 void setSkyFaces(const uint8_t *const faces[6]) {
