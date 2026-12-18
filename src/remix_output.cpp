@@ -1231,6 +1231,7 @@ int g_overlayDraw = 0;
 // onDraw: the draw's instance samples its texture at uv x scale + offset
 // (remixapi_InstanceInfoTexcoordTransformEXT), or null.
 const float *g_drawTexcoord = nullptr;
+uint32_t g_partialRecordsDropped = 0; // unused scene records let go at a partial write, since launch
 std::unordered_set<const void *> g_partialStale; // written in part since the scene took them (g_textureLock)
 
 remixapi_MaterialHandle materialFor(const void *texture, float skyBrightness = 0, bool nearest = false) {
@@ -11835,8 +11836,22 @@ void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height
   g_textures.erase(texture);
   g_lastUploads.erase(texture);
 #else
-  if (g_partialStale.size() < 256 || g_partialStale.count(texture))
+  if (g_partialStale.size() < 256 || g_partialStale.count(texture)) {
     g_partialStale.insert(texture);
+    // The scene's record is of the first whole upload, which no draw will be
+    // given again (refreshPartialTexture makes a dynamic one from the copy
+    // when a scene draw asks). One nothing was made from is let go: the
+    // runtime kept a 4096x4096 page's texels (64 MiB) for a texture the UI
+    // alone draws, from its own registration.
+    if (const auto record = g_textures.find(texture); record != g_textures.end() && record->second) {
+      const RemixTexture &r = *record->second;
+      if (!r.dynamic && !r.material && !r.pointMaterial && !r.skyMaterial && !r.clampMaterial &&
+          !r.pointClampMaterial && r.emissive.empty()) {
+        g_textures.erase(record);
+        ++g_partialRecordsDropped;
+      }
+    }
+  }
 #endif
 }
 
@@ -13333,8 +13348,9 @@ void dumpStatistics(FILE *out) {
                "path-traced glass %.1f\n",
           g_stats.cableDraws.exchange(0) / f, g_stats.cableNoBase.exchange(0) / f, g_stats.mirrorDraws.exchange(0) / f,
           g_stats.refractGlassDraws.exchange(0) / f);
-  fprintf(out, "   textures written a rectangle at a time (Chromium pages) refreshed for the scene since the last dump: %u\n",
-          g_partialRefreshes);
+  fprintf(out, "   textures written a rectangle at a time (Chromium pages) refreshed for the scene since the last dump: %u | "
+              "unused scene records of such textures let go since launch: %u\n",
+          g_partialRefreshes, g_partialRecordsDropped);
   g_partialRefreshes = 0;
   fprintf(out, "   UnlitTwoTexture products (base x texture2 through their transforms) made since the last dump: %u, materials not read %u (OPENREMIX_PROXY_TWO_TEXTURE)\n",
           g_twoTextureImages, g_twoTextureFailed);
