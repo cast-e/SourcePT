@@ -2990,6 +2990,125 @@ const char *const kFfOutcomes[11] = {"instance",      "UI",          "flat, not 
                                      "pass layer",    "rtx.conf ignored", "other (onDraw rules)"};
 std::map<std::string, uint32_t> g_ffSkipped; // reason -> draws (render thread; read under g_transientSampleLock)
 
+#if defined(PROXY_GAME_PORTAL2)
+// Bink video (the menu's background, the films between chapters): the Bik
+// shader samples three planes, Y on sampler 0, Cr on 1 and Cb on 2 (L8
+// textures the engine rewrites at every frame of the film), and makes the
+// colour itself. The proxy took no L8 upload, so the draw had no picture and
+// was dropped: the menu had nothing behind it. The planes are kept
+// (onTextureUpload) and the draw shows a picture made of them, a CPU copy as
+// any 2D texture's (uiTextureFor), named by its record. g_textureLock.
+struct VideoPlane {
+  uint32_t width = 0, height = 0, version = 0;
+  std::vector<uint8_t> data;
+};
+struct VideoFrame {
+  uint32_t versions[3] = {};
+};
+std::unordered_map<const void *, VideoPlane> g_videoPlanes;
+std::unordered_map<const void *, std::unique_ptr<VideoFrame>> g_videoFrames; // by the Y plane's texture
+
+void storeVideoPlane(const void *texture, uint32_t width, uint32_t height, const RECT *rect, const uint8_t *data,
+                     uint32_t pitch) {
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  VideoPlane &plane = g_videoPlanes[texture];
+  if (plane.width != width || plane.height != height) {
+    plane.width = width;
+    plane.height = height;
+    plane.data.assign(size_t(width) * height, 0);
+  }
+  // A locked rectangle's bits begin at its corner.
+  const uint32_t x0 = rect ? std::min(uint32_t(rect->left), width) : 0, y0 = rect ? std::min(uint32_t(rect->top), height) : 0;
+  const uint32_t x1 = rect ? std::min(uint32_t(rect->right), width) : width;
+  const uint32_t y1 = rect ? std::min(uint32_t(rect->bottom), height) : height;
+  if (x1 <= x0)
+    return;
+  // The engine writes the planes at every frame of its own, the film's frame
+  // or not: the same bytes again change nothing (no picture is made of them).
+  bool changed = false;
+  for (uint32_t y = y0; y < y1; ++y) {
+    uint8_t *row = plane.data.data() + size_t(y) * width + x0;
+    const uint8_t *from = data + size_t(y - y0) * pitch;
+    if (changed || std::memcmp(row, from, x1 - x0) != 0) {
+      std::memcpy(row, from, x1 - x0);
+      changed = true;
+    }
+  }
+  plane.version += changed;
+}
+
+// The picture of a Bik draw's planes (a key of g_cpuTextures), or null: not
+// such a draw, or a plane was not written yet.
+const void *videoFrameFor(const Draw &d) {
+  if (_stricmp(engine_materials::bound().shader, "Bik") != 0 || !d.stageTextures[0])
+    return nullptr;
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+  const VideoPlane *planes[3];
+  for (int i = 0; i < 3; ++i) {
+    const auto found = d.stageTextures[i] ? g_videoPlanes.find(d.stageTextures[i]) : g_videoPlanes.end();
+    if (found == g_videoPlanes.end() || !found->second.width || !found->second.height)
+      return nullptr;
+    planes[i] = &found->second;
+  }
+  auto &frame = g_videoFrames[d.stageTextures[0]];
+  if (!frame)
+    frame = std::make_unique<VideoFrame>();
+  const void *key = frame.get();
+  const uint32_t width = planes[0]->width, height = planes[0]->height;
+  auto &cpu = g_cpuTextures[key];
+  const bool fresh = !cpu || cpu->width != width || cpu->height != height;
+  if (!fresh && frame->versions[0] == planes[0]->version && frame->versions[1] == planes[1]->version &&
+      frame->versions[2] == planes[2]->version)
+    return key;
+  if (fresh) {
+    if (cpu && cpu->registeredVersion && g_ready)
+      g_api.FreeUITexture(reinterpret_cast<uintptr_t>(cpu.get()));
+    cpu = std::make_shared<CpuTexture>();
+    cpu->width = width;
+    cpu->height = height;
+    cpu->format = D3DFMT_A8R8G8B8;
+    cpu->data.resize(size_t(width) * height * 4);
+  }
+  // BT.601, video range, as the shader's: 16.16 fixed point.
+  const auto clamp8 = [](int v) { return uint8_t(v < 0 ? 0 : v > 255 ? 255 : v); };
+  uint8_t *out = cpu->data.data();
+  for (uint32_t y = 0; y < height; ++y) {
+    const uint8_t *luma = planes[0]->data.data() + size_t(y) * width;
+    const uint8_t *cr = planes[1]->data.data() + size_t(uint64_t(y) * planes[1]->height / height) * planes[1]->width;
+    const uint8_t *cb = planes[2]->data.data() + size_t(uint64_t(y) * planes[2]->height / height) * planes[2]->width;
+    const uint32_t stepR = uint32_t((uint64_t(planes[1]->width) << 16) / width);
+    const uint32_t stepB = uint32_t((uint64_t(planes[2]->width) << 16) / width);
+    for (uint32_t x = 0; x < width; ++x, out += 4) {
+      const int c = (int(luma[x]) - 16) * 76309, r = int(cr[(x * stepR) >> 16]) - 128, b = int(cb[(x * stepB) >> 16]) - 128;
+      out[0] = clamp8((c + 132252 * b + 32768) >> 16);
+      out[1] = clamp8((c - 53281 * r - 25625 * b + 32768) >> 16);
+      out[2] = clamp8((c + 104597 * r + 32768) >> 16);
+      out[3] = 0xff;
+    }
+  }
+  for (int i = 0; i < 3; ++i)
+    frame->versions[i] = planes[i]->version;
+  cpu->touch(0, 0, width, height);
+  ++cpu->version;
+  return key;
+}
+
+// A texture is gone: its plane, and the picture made with it as the Y plane.
+void forgetVideoTexture(const void *texture) {
+  g_videoPlanes.erase(texture);
+  const auto frame = g_videoFrames.find(texture);
+  if (frame == g_videoFrames.end())
+    return;
+  const auto cpu = g_cpuTextures.find(frame->second.get());
+  if (cpu != g_cpuTextures.end()) {
+    if (cpu->second && cpu->second->registeredVersion && g_ready)
+      g_api.FreeUITexture(reinterpret_cast<uintptr_t>(cpu->second.get()));
+    g_cpuTextures.erase(cpu);
+  }
+  g_videoFrames.erase(frame);
+}
+#endif
+
 // UI texture (re)registrations: count, bytes and time since the last dump.
 std::atomic<uint32_t> g_usUiRegister{0}, g_usUiRegisterApi{0};
 std::atomic<uint64_t> g_uiRegistrations{0}, g_uiRegionUpdates{0}, g_uiRegisteredBytes{0};
@@ -3186,7 +3305,15 @@ void captureUi(const Draw &d) {
   // read back while 2D draws show it.
   if (d.texture0Target)
     d3d::requestModelViewTexture(d.texture0);
-  if (d.texture0 && !(texture = uiTextureFor(d.texture0))) {
+  const void *texture0 = d.texture0;
+  bool video = false; // a film's picture: over the whole screen under the panels' stencil test, and kept
+#if defined(PROXY_GAME_PORTAL2)
+  if (const void *frame = videoFrameFor(d)) {
+    texture0 = frame;
+    video = true;
+  }
+#endif
+  if (texture0 && !(texture = uiTextureFor(texture0))) {
     ++g_stats.uiNoTexture; // render-target sampling (post-processing): not UI
     // A halo's blurred image, composited once per pass outside the sources.
     if (maskGroup >= 0 && maskOutside) {
@@ -3327,7 +3454,7 @@ void captureUi(const Draw &d) {
   // it is masked; otherwise it would cover everything and is dropped. Smaller
   // draws of unknown groups (addons' round avatars) stay, unmasked. A layer's
   // (a panel's background) is drawn as it is.
-  if (stencilTested && !layer) {
+  if (stencilTested && !layer && !video) {
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
     for (size_t i = base; i < g_uiVertices.size(); ++i) {
       x0 = std::min(x0, g_uiVertices[i].x), x1 = std::max(x1, g_uiVertices[i].x);
@@ -3404,8 +3531,15 @@ void captureUi(const Draw &d) {
             g_uiCommands.size(), indices.size(), count, x0, y0, x1, y1, (void*)d.texture0, (void*)texture, command.flags, maskGroup);
   }
 #endif
-  g_uiCommands.push_back(command);
-  g_uiCommandMasks.push_back({maskGroup, maskOutside});
+  if (video) {
+    // Behind the frame's other 2D draws: the engine draws some before it (the
+    // net graph's text), kept in front there by the panels' stencil values.
+    g_uiCommands.insert(g_uiCommands.begin(), command);
+    g_uiCommandMasks.insert(g_uiCommandMasks.begin(), {maskGroup, maskOutside});
+  } else {
+    g_uiCommands.push_back(command);
+    g_uiCommandMasks.push_back({maskGroup, maskOutside});
+  }
   ++g_stats.uiDraws;
 }
 
@@ -11757,6 +11891,12 @@ void onTextureUpload(const void *texture, uint32_t width, uint32_t height, D3DFO
                                     : std::move(rawPixels);
 
 #else
+#if defined(PROXY_GAME_PORTAL2)
+    if (format == D3DFMT_L8) { // a Bink film's plane
+      storeVideoPlane(texture, width, height, nullptr, data, pitch);
+      return;
+    }
+#endif
     ++g_stats.textureSkipped;
     return;
   }
@@ -11874,6 +12014,12 @@ void onTextureLevel(const void *texture, uint32_t level, uint32_t width, uint32_
 
 void onTexturePartialUpload(const void *texture, uint32_t width, uint32_t height, D3DFORMAT format, const RECT &rect,
                             const uint8_t *data, uint32_t pitch) {
+#if defined(PROXY_GAME_PORTAL2)
+  if (g_ready && data && format == D3DFMT_L8) {
+    storeVideoPlane(texture, width, height, &rect, data, pitch);
+    return;
+  }
+#endif
   if (!g_ready || !data || !keepCpuCopy(format, width, height))
     return;
   uint32_t rowBytes, rows;
@@ -12822,6 +12968,9 @@ void onTextureReleased(const void *texture) {
   g_partialStale.erase(texture);
   g_lastUploads.erase(texture);
   g_pendingTextures.erase(texture);
+#if defined(PROXY_GAME_PORTAL2)
+  forgetVideoTexture(texture);
+#endif
   auto cpu = g_cpuTextures.find(texture);
   if (cpu != g_cpuTextures.end()) {
 #if defined(PROXY_GAME_SDK2013SP_X32)
