@@ -11373,6 +11373,13 @@ void onPresent() {
     diag::stage("OPENREMIX_PROXY_CRASH_TEST: faulting on purpose");
     *reinterpret_cast<volatile int *>(uintptr_t(0x10)) = 1;
   }
+  // Before the frame is sent: through the bridge these ask the runtime's
+  // process and wait for all it was sent, and after Present that was the whole
+  // frame (twice a second a frame of twice the length, then a short one). Here
+  // sampleFramePerformance has waited already. (What they report of the
+  // runtime is of the frame before, as they compare between samples.)
+  logWindowState(presents);
+  logRendererState(presents, g_instances.size());
   sendSceneFog();
   hostpass::submit(g_dumpFlat);
   remixapi_ErrorCode presentResult;
@@ -11388,8 +11395,6 @@ void onPresent() {
   frame_profile::sample(g_frameIntervalMs, presentResult, g_gameWindow, g_api.GetWindowState, hostStages);
   if (mark)
     diag::stage("frame %u: presented", presents);
-  logWindowState(presents);
-  logRendererState(presents, g_instances.size());
 #ifdef PROXY_GAME_SFM
   if (presents % 600 == 0)
     diag::stage("frame %u: Source Filmmaker scenes drawn %u, frames showing the held scene %u (held now: %zu instances, %zu views, %zu one-frame meshes)",
