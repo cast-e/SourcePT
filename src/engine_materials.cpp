@@ -333,6 +333,13 @@ struct Entry {
   // ExoPBR.
   int16_t tex1 = -1, tex2 = -1;
   int16_t model = -1;
+  // Refract's $localrefract (Portal 2: read at the first bind): the shader
+  // then refracts nothing. It shows $basetexture, a picture of what is behind
+  // the glass (a lamp's tubes: glass/glasswindow_refract01), shifted by the
+  // normal map and times $refracttint, without lighting: a light panel. As a
+  // lit surface it was a grey sheet shaded by the room.
+  int16_t localRefract = -1, refractTint = -1;
+  bool isLocalRefract = false;
   bool isExoPbr = false;
   bool pbrCapable = false;
   std::string name, shaderName;
@@ -479,6 +486,8 @@ void resolve(Entry &e, void *material) {
       {"$texture1", &Entry::tex1},
       {"$texture2", &Entry::tex2},
       {"$model", &Entry::model},
+      {"$localrefract", &Entry::localRefract},
+      {"$refracttint", &Entry::refractTint},
   };
   for (int i = 0; i < e.count; ++i) {
     void *var = paramAt(e, i);
@@ -490,6 +499,13 @@ void resolve(Entry &e, void *material) {
         e.*w.index = int16_t(i);
   }
   const std::string shaderLower = lower(e.shaderName.c_str());
+  if (shaderLower.compare(0, 7, "refract") == 0 && e.base >= 0) {
+    void *local = paramAt(e, e.localRefract);
+    if (defined(local) && g_varInt(local) != 0) {
+      e.isLocalRefract = true;
+      e.kind = Shading::Unlit;
+    }
+  }
   e.isExoPbr = pbr::isScreenspacePbr(shaderLower) && (e.tex1 >= 0 || e.tex2 >= 0);
 }
 
@@ -510,6 +526,15 @@ void read(Entry &e, Shading &out) {
     out.mode = Shading::Unlit;
     out.vertexColor = (flags & kFlagVertexColor) != 0;
     out.vertexAlpha = (flags & kFlagVertexAlpha) != 0;
+    if (e.isLocalRefract) {
+      // $refracttint, a gamma value the shader linearizes.
+      float tint[3] = {1, 1, 1};
+      vec3(e, e.refractTint, tint);
+      for (int c = 0; c < 3; ++c)
+        out.tint[c] = std::pow(std::max(tint[c], 0.0f), 2.2f);
+      out.vertexColor = out.vertexAlpha = false;
+      return;
+    }
     // $color x $color2, gamma values the shaders linearize.
     float color[3] = {1, 1, 1}, color2[3] = {1, 1, 1};
     vec3(e, e.color, color);

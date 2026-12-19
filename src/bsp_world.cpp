@@ -694,10 +694,32 @@ bool parseColor(const std::string &text, float out[3]) {
 // engine's rules (engine_materials reads the same from live materials), with
 // the VMT's static values; material proxies do not run for the BSP world.
 // maskCandidates: the mask texture's hashes.
+// Refract with $localrefract (Portal 2's glass/glasswindow_refract01, the
+// lamp behind glass of its test chambers): the shader refracts nothing. It
+// shows $basetexture, a picture of what is behind the glass (the lamp's
+// tubes), shifted by the normal map and times $refracttint, without
+// lighting: a light panel, not a sheet of glass. Left unresolved as a Refract
+// material that cannot be imported, it was drawn without a material, a white
+// sheet shaded by the room.
+bool localRefract(KeyValues &kv) {
+  return kv.shader == "refract" && kv.values.count("$localrefract") && std::atoi(kv.values["$localrefract"].c_str()) != 0 &&
+         kv.values.count("$basetexture") && !kv.values["$basetexture"].empty();
+}
+
 engine_materials::Shading materialShading(KeyValues &kv, std::vector<uint64_t> &maskCandidates) {
   using engine_materials::Shading;
   Shading out;
   auto number = [&](const char *k) { return kv.values.count(k) ? float(std::atof(kv.values[k].c_str())) : 0.0f; };
+  if (localRefract(kv)) {
+    out.mode = Shading::Unlit;
+    // $refracttint, a gamma value the shader linearizes.
+    float tint[3] = {1, 1, 1};
+    if (kv.values.count("$refracttint"))
+      parseColor(kv.values["$refracttint"], tint);
+    for (int c = 0; c < 3; ++c)
+      out.tint[c] = std::pow(std::max(tint[c], 0.0f), 2.2f);
+    return out;
+  }
   const Shading::Mode kind = engine_materials::shaderMode(kv.shader.c_str());
   if (kind == Shading::Unlit) {
     out.mode = Shading::Unlit;
@@ -2301,7 +2323,7 @@ int materialByName(const std::string &name, bool brush) {
   }
   refract::Description glass;
   const bool isGlass = loaded && !brush && additiveGlass(kv, glass);
-  if (loaded && (kv.shader == "refract" || isGlass)) {
+  if (loaded && ((kv.shader == "refract" && !localRefract(kv)) || isGlass)) {
     loadRefract(kv, cacheKey, m, isGlass ? &glass : nullptr);
     slot = int(g_world.materials.size());
     g_world.materials.push_back(std::move(m));
