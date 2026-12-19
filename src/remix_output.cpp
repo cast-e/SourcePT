@@ -2238,6 +2238,7 @@ constexpr size_t kLightDescSize = 88, kLightDescPart = offsetof(SourceLight, coo
 
 std::mutex g_lightLock;
 std::unordered_map<uint64_t, SourceLight> g_frameLights, g_lastLights;
+std::vector<uint64_t> g_setLights; // g_frameLights' keys onSetLights made this frame
 struct CachedLight {
   remixapi_LightHandle handle = nullptr;
   uint64_t lastFrame = 0;
@@ -9701,15 +9702,33 @@ void onSetLights(int count, const void *lights) {
     std::memcpy(&l, static_cast<const uint8_t *>(lights) + i * kLightDescSize, kLightDescPart);
     if (l.type < 1 || l.type > 3 || bsp::providesLight(l.type, l.position, l.direction))
       continue;
-    // Identity: type, color, position, direction and falloff (not derived
-    // values). Directional lights carry a per-model position; they are the
-    // same light for every model, so position and falloff are ignored.
-    SourceLight key = l;
+    // Identity: a point or spot light is the one at its position, whatever
+    // its colour and falloff. By its contents it was another light at every
+    // step of a fade or a flicker (a map's switched lights reach the proxy
+    // only here in engines whose lightstyles are not read), and each new
+    // light is one leaving and one joining the runtime's light tree, which
+    // then matches all of its lights again: 24 ms a frame with a map's
+    // 278,000 emissive triangles while four lights faded in (Portal 2).
+    // Its definition (onPresent) changes with its contents instead, and the
+    // runtime's light is changed in place. Directional lights carry a
+    // per-model position; they are the same light for every model, by type,
+    // colour and direction.
+    uint64_t hash;
     if (l.type == 2) {
+      SourceLight key = l;
       std::memset(key.position, 0, sizeof(key.position));
       key.range = key.falloff = key.attenuation0 = key.attenuation1 = key.attenuation2 = key.theta = key.phi = 0;
+      hash = fnv(&key, offsetof(SourceLight, thetaDot));
+    } else {
+      float place[4] = {float(l.type), l.position[0], l.position[1], l.position[2]};
+      hash = fnv(place, sizeof(place), 0x5345544c49474854ull);
     }
-    g_frameLights[fnv(&key, offsetof(SourceLight, thetaDot))] = l;
+    // (Handed to several models in a frame: the brightest, whatever their order.)
+    const auto [slot, added] = g_frameLights.try_emplace(hash, l);
+    if (added)
+      g_setLights.push_back(hash);
+    else if (l.color[0] + l.color[1] + l.color[2] > slot->second.color[0] + slot->second.color[1] + slot->second.color[2])
+      slot->second = l;
   }
 }
 
@@ -10133,6 +10152,7 @@ void discardFrame() {
   g_portalViews.clear();
   g_viewOrder = 0;
   g_frameLights.clear();
+  g_setLights.clear();
   g_uiVertices.clear();
   g_uiIndices.clear();
   g_uiCommands.clear();
@@ -11122,10 +11142,15 @@ void onPresent() {
         duplicates += duplicate;
         it = duplicate ? g_frameLights.erase(it) : std::next(it);
       }
-    // What is left of SetLight this frame, by type (statistics).
+    // What is left of SetLight this frame, by type (statistics), each
+    // defined by its contents (its identity is its place: onSetLights).
     for (const auto &[hash, l] : g_frameLights)
       if (l.type >= 1 && l.type <= 3)
         ++g_stats.setLightKept[l.type];
+    for (const uint64_t hash : g_setLights)
+      if (const auto found = g_frameLights.find(hash); found != g_frameLights.end())
+        g_lightDefinitions[hash] = fnv(&found->second, kLightDescPart) | 1;
+    g_setLights.clear();
     g_stats.projectedCopies += projectedCopies;
     auto addDefined = [](uint64_t hash, const SourceLight &l) {
       g_frameLights[hash] = l;
