@@ -123,6 +123,45 @@ remixapi_ErrorCode call(Encoder &e, void *out = nullptr, size_t outSize = 0, uin
   return static_cast<remixapi_ErrorCode>(reply->result);
 }
 
+// call() for a getter that a thread other than the one that draws may ask
+// (the proxy's statistics thread, every 10 s). The client lock is held on
+// entry and on return, and released while the host works through what is
+// queued ahead of the command, which is a frame's work. Held for that long,
+// it kept the drawing thread from its next command: one frame in every dump
+// took twice as long as the others.
+// While the lock is released the reply area may take the answer to a later
+// command of another thread: the command is then sent again.
+SRWLOCK g_getterLock = SRWLOCK_INIT; // one such getter at a time; taken before the client lock
+remixapi_ErrorCode callReleased(Encoder &e, void *out = nullptr, size_t outSize = 0, uint32_t *outCopied = nullptr) {
+  auto &s = state();
+  std::vector<uint8_t> record = e.buffer(); // the encoder is another thread's once the lock is released
+  for (int attempt = 0; attempt < 4 && s.transport.running(); ++attempt) {
+    const uint64_t seq = s.transport.submit(record, true);
+    ReleaseSRWLockExclusive(&s.lock);
+    // Not waitFor(): its wake-up belongs to the thread that holds the lock.
+    for (int spin = 0; s.transport.running() && !s.transport.answered(seq); ++spin)
+      spin < 256 ? YieldProcessor() : Sleep(1);
+    AcquireSRWLockExclusive(&s.lock);
+    const proto::Reply *reply = nullptr;
+    const uint8_t *payload = nullptr;
+    if (!s.transport.running() || !s.transport.answered(seq))
+      break;
+    if (!s.transport.waitReply(seq, reply, payload))
+      continue; // another thread's answer is there now
+    const size_t n = reply->size < outSize ? reply->size : outSize;
+    if (out && n)
+      std::memcpy(out, payload, n);
+    if (outCopied)
+      *outCopied = static_cast<uint32_t>(n);
+    return static_cast<remixapi_ErrorCode>(reply->result);
+  }
+  return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+}
+struct GetterLock {
+  GetterLock() { AcquireSRWLockExclusive(&g_getterLock); }
+  ~GetterLock() { ReleaseSRWLockExclusive(&g_getterLock); }
+};
+
 remixapi_ErrorCode postInfo(Op op, StructId id, const void *info) {
   Encoder &e = begin(op, sizeof(proto::ArgsInfo));
   e.setArgs(proto::ArgsInfo{e.structure(id, info)});
@@ -694,10 +733,11 @@ static remixapi_ErrorCode getStatistics(proto::StatKind kind, void *out, uint32_
   std::memcpy(&structSize, out, 4);
   if (structSize && structSize < size)
     size = structSize;
+  GetterLock getter;
   GUARD();
   Encoder &e = begin(Op::GetStatistics, sizeof(proto::ArgsStat));
   e.setArgs(proto::ArgsStat{kind, size});
-  return call(e, out, size);
+  return callReleased(e, out, size);
 }
 
 #define STAT_GETTER(fn, type, kind)                                                                            \
@@ -1086,9 +1126,10 @@ REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_ConfigureUSDModsEXT(const rem
 REMIXAPI remixapi_ErrorCode REMIXAPI_CALL remixapi_GetUSDModsDiagnosticEXT(char *out, uint32_t capacity) {
   if (!out || capacity < 1)
     return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+  GetterLock getter;
   GUARD();
   uint32_t copied = 0;
-  const auto r = call(begin(Op::GetUSDModsDiagnostic), out, capacity - 1, &copied);
+  const auto r = callReleased(begin(Op::GetUSDModsDiagnostic), out, capacity - 1, &copied);
   out[copied] = 0;
   return r;
 }

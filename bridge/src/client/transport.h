@@ -16,6 +16,12 @@ public:
   int32_t start(Log &log, std::string &error);
   void stop();
   bool running() const { return m_header != nullptr && !m_hostDead; }
+  // The host has answered synchronous command `seq` (or a later one).
+  // (Asked without the client lock: false once stop() has run.)
+  bool answered(uint64_t seq) const {
+    const auto *header = m_header;
+    return header && header->syncDone.load(std::memory_order_acquire) >= seq;
+  }
 
   // Writes one complete record (Record header included, already sized).
   // Records larger than a quarter of the ring travel as a blob plus an
