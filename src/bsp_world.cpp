@@ -705,7 +705,13 @@ bool parseColor(const std::string &text, float out[3]) {
 // around them): what glows is the picture by that alpha, and the dark
 // surround is lit by the room, as in the game, where it stays as dark as the
 // walls. Emitted whole, the surround was a light grey slab in a dark room.
-// The glass over it is smooth, with the material's ribs ($normalmap).
+// The glass over it is a sheet of its own, the path-traced one a Refract
+// material gets, with the material's ribs ($normalmap): the lamp's model
+// parts are set back by kLampRecess behind it (loadPropModel), and the ribs bend
+// the picture as the view moves, which the shader fakes by shifting the
+// picture along the normal map. Without a normal map, or a sheet the runtime
+// did not make, the lamp stays at its faces, smooth.
+constexpr float kLampRecess = 4;
 bool localRefract(KeyValues &kv) {
   return kv.shader == "refract" && kv.values.count("$localrefract") && std::atoi(kv.values["$localrefract"].c_str()) != 0 &&
          kv.values.count("$basetexture") && !kv.values["$basetexture"].empty();
@@ -843,6 +849,10 @@ struct Material {
   bool additive = false; // an overlay's $additive (a glow painted on a wall)
   float opacity = 1;
   bool noCull = false; // $nocull: Source draws both sides
+  // A $localrefract lamp's glass (localRefract): the material of the sheet
+  // where its model parts are, which are themselves set back by kLampRecess
+  // (-1: none).
+  int glassOver = -1;
   bool owned = false; // ref.handle created here (water)
   bool requiresOwned = false; // optical imports cannot fall back to opaque texture lookup
   std::string importFailure;
@@ -1170,6 +1180,7 @@ struct World {
   // Blended second layers of displacements: decal sheets with per-vertex alpha.
   std::map<std::array<int32_t, 5>, OverlayGroup> layerGroups;
   std::unordered_map<int, SecondLayer> secondLayers; // by base material index
+  uint32_t lampFaces = 0; // model parts of lamps behind glass (localRefract): a sheet, the lamp set back
   LayerStatistics layers;
   std::string pbrNames; // statistics: each world material's PBR conversion
   CullStatistics cull;
@@ -1781,6 +1792,35 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
             g_world.cull.propAgainst += against;
             g_world.cull.propPartsAlong += along > against;
           }
+          // A lamp behind glass (localRefract): the sheet where the part is,
+          // the lamp set back behind it along its normals.
+          if (const int glassOver = g_world.materials[material].glassOver; glassOver >= 0) {
+            remixapi_MeshInfoSurfaceTriangles pane = {};
+            pane.vertices_values = partVertices.data();
+            pane.vertices_count = partVertices.size();
+            pane.indices_values = partIndices.data();
+            pane.indices_count = partIndices.size();
+            remixapi_MeshInfo paneInfo = {};
+            paneInfo.sType = REMIXAPI_STRUCT_TYPE_MESH_INFO;
+            paneInfo.hash = (geometry ^ textureHash) ^ 0x6c616d70676c617373ull ^ (lit ? 0x6c6974ull : 0);
+            paneInfo.surfaces_values = &pane;
+            paneInfo.surfaces_count = 1;
+            PropPart sheet;
+            sheet.material = glassOver;
+            sheet.replacementHash = paneInfo.hash;
+            if (g_world.api->CreateMesh(&paneInfo, &sheet.mesh) == REMIXAPI_ERROR_CODE_SUCCESS) {
+              for (const auto &v : partVertices)
+                sheet.positions.insert(sheet.positions.end(), {v.position[0], v.position[1], v.position[2]});
+              if (g_world.skyTraced) sheet.loadVertices = partVertices;
+              sheet.indices = partIndices;
+              out.parts.push_back(std::move(sheet));
+              ++g_world.propParts;
+              ++g_world.lampFaces;
+              for (auto &v : partVertices)
+                for (int c = 0; c < 3; ++c)
+                  v.position[c] -= v.normal[c] * kLampRecess;
+            }
+          }
           remixapi_MeshInfoSurfaceTriangles surface = {};
           surface.vertices_values = partVertices.data();
           surface.vertices_count = partVertices.size();
@@ -2326,6 +2366,17 @@ int materialByName(const std::string &name, bool brush) {
     const auto capture = kv.values.find("$envmap");
     if (capture != kv.values.end()) m.captureReference = cubemaps::captureOrigin(capture->second, g_world.map);
   }
+  if (loaded && localRefract(kv) && kv.values.count("$normalmap") && !kv.values["$normalmap"].empty()) {
+    Material sheet;
+    sheet.name = name + " (glass)";
+    refract::Description ribs;
+    ribs.normalTexture = lower(kv.values["$normalmap"]);
+    loadRefract(kv, cacheKey + "\x02glass", sheet, &ribs);
+    if (sheet.resolved) {
+      m.glassOver = int(g_world.materials.size());
+      g_world.materials.push_back(std::move(sheet));
+    }
+  }
   refract::Description glass;
   const bool isGlass = loaded && !brush && additiveGlass(kv, glass);
   if (loaded && ((kv.shader == "refract" && !localRefract(kv)) || isGlass)) {
@@ -2545,7 +2596,9 @@ int materialByName(const std::string &name, bool brush) {
     }
     if (emissiveEnabled())
       m.shading = materialShading(kv, m.maskCandidates);
-    if (localRefract(kv)) {
+    if (localRefract(kv) && m.glassOver >= 0) {
+      m.shading.base = m.baseTexture;
+    } else if (localRefract(kv)) {
       m.shading.base = m.baseTexture;
       m.shading.pbr.active = true;
       m.shading.pbr.roughness = 0.12f;
@@ -7106,6 +7159,7 @@ void dumpStatistics(FILE *out) {
     resolved += m.resolved;
   for (auto &[key, group] : g_world.groups)
     meshes += group.mesh != nullptr;
+  fprintf(out, "   lamps behind glass ($localrefract): %u model parts set back behind a sheet\n", g_world.lampFaces);
   fprintf(out,
           "   BSP world %s: faces %u displacements %u (sky %u) triangles %u | materials %u/%zu resolved | groups %zu "
           "(meshes %u) | left to the engine: translucent %u, ignored %u | rtx.conf-ignored brush materials kept %u | sky camera %d | corners with smoothed normals %u\n"
