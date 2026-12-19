@@ -1234,8 +1234,10 @@ int g_overlayDraw = 0;
 // (the draw is left out), 2 yes, `layer` the texture that stands for the gel
 // on it, read with the lightmap's coordinates. g_gelDraw: onDraw is drawing
 // that layer.
-int gelLayerFor(const Draw &d, const void *&layer);
+// `normal`: the texture of the layer's normal map (0: not made yet).
+int gelLayerFor(const Draw &d, const void *&layer, uint64_t &normal);
 bool g_gelDraw = false;
+uint64_t g_gelNormal = 0; // of the layer onDraw is drawing
 #endif
 // onDraw: the draw's instance samples its texture at uv x scale + offset
 // (remixapi_InstanceInfoTexcoordTransformEXT), or null.
@@ -2006,7 +2008,9 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
     return nullptr;
 #if defined(PROXY_GAME_PORTAL2)
   // (A gel layer's shading is its own, not that of a base texture's material.)
-  const PbrMaps maps = pbrMapsFor(*it->second, s, g_gelDraw);
+  PbrMaps maps = pbrMapsFor(*it->second, s, g_gelDraw);
+  if (g_gelDraw)
+    maps.normal = g_gelNormal;
 #else
   const PbrMaps maps = pbrMapsFor(*it->second, s, false);
 #endif
@@ -7631,7 +7635,8 @@ void onDraw(const Draw &d) {
   // coordinates (TEXCOORD1; the pass has no texture of its own on TEXCOORD0).
   if (!g_gelDraw && d.blend && d.elements) {
     const void *layer = nullptr;
-    if (const int gel = gelLayerFor(d, layer)) {
+    uint64_t normal = 0;
+    if (const int gel = gelLayerFor(d, layer, normal)) {
       if (gel == 2 && findElement(d.elements, D3DDECLUSAGE_TEXCOORD, 1)) {
         static D3DVERTEXELEMENT9 remapped[65]; // render thread
         size_t n = 0;
@@ -7648,6 +7653,7 @@ void onDraw(const Draw &d) {
         paint.alphaTest = false;
         paint.depthBias = true; // a decal: lifted off the surface it is coplanar with
         g_gelDraw = true;
+        g_gelNormal = normal;
         onDraw(paint);
         g_gelDraw = false;
       }
@@ -12592,7 +12598,11 @@ const void *twoTextureFor(const Draw &d, float texcoord[4]) {
 // 40 x 20 times the coordinates: the ragged edge), and towards the edge the
 // colour thins to a grey of half its brightness. When the paint map changes
 // only the layer's texels around the change are made and sent again. Its
-// shading is a smooth coat's (onDraw). Render thread.
+// shading is a smooth coat's (onDraw), with the splat texture's normals: the
+// shader reads them at 40 x 20 times the lightmap's coordinates, and a
+// material's maps are read at its texture's, so they are laid out over a
+// page once for each page size (GelNormal: off the render thread, then a
+// texture with mips, kGelNormalScale texels a paint texel). Render thread.
 struct GelPage {
   uint32_t version = ~0u, splatVersion = ~0u;
   uint32_t width = 0, height = 0;
@@ -12603,6 +12613,18 @@ struct GelSamplers {
   int paint = -1, splat = -1;
 };
 constexpr uint32_t kGelScale = 4;
+constexpr uint32_t kGelNormalScale = 8, kGelNormalSide = 4096; // at most that many texels a side
+struct GelNormal {
+  struct Job {
+    std::atomic<bool> done{false};
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> pixels;
+  };
+  std::shared_ptr<Job> job; // started; its thread is on its own
+  bool queued = false;      // its picture was handed over
+  uint32_t splatVersion = 0;
+};
+std::unordered_map<uint64_t, std::unique_ptr<GelNormal>> g_gelNormals; // by page size (width << 32 | height)
 std::unordered_map<const void *, std::unique_ptr<GelPage>> g_gelPages; // by paint map texture
 shader_tables::Cache<GelSamplers> g_gelShaders;
 // Since the last dump.
@@ -12679,7 +12701,54 @@ void composeGel(GelPage &page, const std::vector<uint8_t> &noise, uint32_t noise
   g_gelTexels += uint64_t(x1 - x0) * (y1 - y0) * kGelScale * kGelScale;
 }
 
-int gelLayerFor(const Draw &d, const void *&layer) {
+// The splat texture's normals over a page of width x height paint texels.
+void startGelNormal(GelNormal &normal, uint32_t width, uint32_t height, std::vector<uint8_t> splat, uint32_t splatWidth,
+                    uint32_t splatHeight) {
+  uint32_t scale = kGelNormalScale;
+  while (scale > 1 && std::max(width, height) * scale > kGelNormalSide)
+    scale /= 2;
+  auto job = std::make_shared<GelNormal::Job>();
+  job->width = width * scale;
+  job->height = height * scale;
+  normal.job = job;
+  normal.queued = false;
+  std::thread([job, splat = std::move(splat), splatWidth, splatHeight] {
+    // The splat texture first reduced to about the texels a repeat of it
+    // takes in the page (halved while it has twice as many).
+    std::vector<uint8_t> small = splat;
+    uint32_t w = splatWidth, h = splatHeight;
+    while (w >= 2 && h >= 2 && (w * 40 >= job->width * 2 || h * 20 >= job->height * 2)) {
+      std::vector<uint8_t> half(size_t(w / 2) * (h / 2) * 4);
+      for (uint32_t y = 0; y < h / 2; ++y)
+        for (uint32_t x = 0; x < w / 2; ++x)
+          for (int c = 0; c < 4; ++c)
+            half[(size_t(y) * (w / 2) + x) * 4 + c] =
+                uint8_t((small[(size_t(2 * y) * w + 2 * x) * 4 + c] + small[(size_t(2 * y) * w + 2 * x + 1) * 4 + c] +
+                         small[(size_t(2 * y + 1) * w + 2 * x) * 4 + c] +
+                         small[(size_t(2 * y + 1) * w + 2 * x + 1) * 4 + c] + 2) / 4);
+      small.swap(half);
+      w /= 2, h /= 2;
+    }
+    job->pixels.resize(size_t(job->width) * job->height * 4);
+    uint8_t *out = job->pixels.data();
+    for (uint32_t y = 0; y < job->height; ++y) {
+      const float v = (y + 0.5f) / job->height * 20 * h - 0.5f, fv = v - std::floor(v);
+      const uint32_t va = uint32_t(int64_t(std::floor(v)) & int64_t(h - 1)), vb = (va + 1) & (h - 1);
+      for (uint32_t x = 0; x < job->width; ++x, out += 4) {
+        const float u = (x + 0.5f) / job->width * 40 * w - 0.5f, fu = u - std::floor(u);
+        const uint32_t ua = uint32_t(int64_t(std::floor(u)) & int64_t(w - 1)), ub = (ua + 1) & (w - 1);
+        const uint8_t *a = &small[(size_t(va) * w + ua) * 4], *b = &small[(size_t(va) * w + ub) * 4],
+                      *c = &small[(size_t(vb) * w + ua) * 4], *e = &small[(size_t(vb) * w + ub) * 4];
+        for (int k = 0; k < 3; ++k)
+          out[k] = uint8_t((a[k] * (1 - fu) + b[k] * fu) * (1 - fv) + (c[k] * (1 - fu) + e[k] * fu) * fv + 0.5f);
+        out[3] = 255;
+      }
+    }
+    job->done = true;
+  }).detach();
+}
+
+int gelLayerFor(const Draw &d, const void *&layer, uint64_t &normalTexture) {
   if (!d.textures || !d.pixelShader || d.srcBlend != D3DBLEND_SRCALPHA || d.dstBlend != D3DBLEND_INVSRCALPHA)
     return 0;
   const GelSamplers *samplers = shader_tables::lookup<GelSamplers>(
@@ -12802,6 +12871,28 @@ int gelLayerFor(const Draw &d, const void *&layer) {
         fclose(f);
       }
     }
+  }
+  // The normals, of this page's size.
+  if (splat) {
+    auto &held = g_gelNormals[uint64_t(width) << 32 | height];
+    if (!held)
+      held = std::make_unique<GelNormal>();
+    GelNormal &normal = *held;
+    if (!normal.job || (normal.queued && normal.splatVersion != splatVersion)) {
+      std::vector<uint8_t> noise;
+      if (texturePixels(splat, splatWidth, splatHeight, splatVersion, splatBgra, &noise) &&
+          noise.size() == size_t(splatWidth) * splatHeight * 4) {
+        normal.splatVersion = splatVersion;
+        startGelNormal(normal, width, height, std::move(noise), splatWidth, splatHeight);
+      }
+    } else if (!normal.queued && normal.job->done) {
+      normal.queued = true;
+      // (B8G8R8A8 rows as the splat texture's: x in red, DirectX's green.)
+      g_targetPixels.push_back(
+          {&normal, normal.job->width, normal.job->height, D3DFMT_A8R8G8B8, std::move(normal.job->pixels), true});
+    }
+    if (const auto found = g_textures.find(&normal); found != g_textures.end() && found->second)
+      normalTexture = found->second->hash;
   }
   if (!made) {
     ++g_gelWaiting; // its record is made after Present
@@ -14008,10 +14099,10 @@ void dumpStatistics(FILE *out) {
 #if defined(PROXY_GAME_PORTAL2)
   if (g_gelDraws) {
     std::lock_guard<std::recursive_mutex> lock(g_textureLock);
-    fprintf(out, "   gels (LightmappedGeneric's paint pass): %.1f draws per frame, pages %zu | layers sent whole %u, in "
+    fprintf(out, "   gels (LightmappedGeneric's paint pass): %.1f draws per frame, pages %zu, normal maps %zu | layers sent whole %u, in "
                  "part %u; %.2f Mtexels made, %.2f ms per frame | left out: layer not made yet %.1f, paint map not "
                  "read (no page, or contents not seen) %.1f\n",
-            std::exchange(g_gelDraws, 0u) / f, g_gelPages.size(), std::exchange(g_gelImages, 0u),
+            std::exchange(g_gelDraws, 0u) / f, g_gelPages.size(), g_gelNormals.size(), std::exchange(g_gelImages, 0u),
             std::exchange(g_gelParts, 0u), std::exchange(g_gelTexels, 0ull) / 1e6,
             std::exchange(g_usGel, 0ull) / f / 1000, std::exchange(g_gelWaiting, 0u) / f,
             std::exchange(g_gelUnread, 0u) / f);
