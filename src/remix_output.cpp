@@ -1943,6 +1943,32 @@ EmissiveMaterial *ensureEmissive(RemixTexture &t, const engine_materials::Shadin
   return &variant;
 }
 
+// A material's shading as the tab's Materials options leave it
+// (light_editor::pbrOptions): without its PBR conversion, or with the one
+// roughness or metalness of all of them, its map of that left out. `store`
+// holds the changed one.
+const engine_materials::Shading &withPbrOptions(const engine_materials::Shading &s, engine_materials::Shading &store) {
+  if (!s.pbr.active)
+    return s;
+  const light_editor::PbrOptions o = light_editor::pbrOptions();
+  if (o.toPbr && o.roughness < 0 && o.metallic < 0)
+    return s;
+  store = s;
+  if (!o.toPbr) {
+    store.pbr = {};
+    return store;
+  }
+  if (o.roughness >= 0) {
+    store.pbr.maps[0] = {};
+    store.pbr.roughness = o.roughness;
+  }
+  if (o.metallic >= 0) {
+    store.pbr.maps[1] = {};
+    store.pbr.metallic = o.metallic;
+  }
+  return store;
+}
+
 // The draw counts of a PBR conversion.
 void countPbr(const PbrMaps &maps) {
   if (!maps.use)
@@ -1956,9 +1982,11 @@ void countPbr(const PbrMaps &maps) {
 // A draw's material: the texture's lit one, or its unlit / self-illuminated
 // variant (falling back to the lit one when its mask texture is not known),
 // with the material's PBR conversion. skinned: a skinned (studio model) draw.
-remixapi_MaterialHandle materialFor(const void *texture, const engine_materials::Shading &s, bool nearest = false,
+remixapi_MaterialHandle materialFor(const void *texture, const engine_materials::Shading &asBound, bool nearest = false,
                                     bool skinned = false) {
   using engine_materials::Shading;
+  Shading changed;
+  const Shading &s = withPbrOptions(asBound, changed);
   if (const int slot = screenSlot(texture); slot >= 0) {
     d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
     return screenMaterial(slot);
@@ -2137,6 +2165,9 @@ bsp::MaterialRef materialForHash(uint64_t hash, const engine_materials::Shading 
                                  const std::vector<uint64_t> *maskCandidates, bool nearest = false,
                                  const bsp::BlendMask *blend = nullptr) {
   using engine_materials::Shading;
+  Shading changed;
+  if (emission)
+    emission = &withPbrOptions(*emission, changed);
   std::lock_guard<std::recursive_mutex> lock(g_textureLock);
   auto it = g_texturesByHash.find(hash);
   if (it == g_texturesByHash.end())
@@ -11086,6 +11117,13 @@ void onPresent() {
       for (int i = 0; i < 3; ++i)
         eye[i] = -(main->view[12] * main->view[i * 4] + main->view[13] * main->view[i * 4 + 1] +
                    main->view[14] * main->view[i * 4 + 2]);
+      // (The map's materials are found once: again when the tab's Materials
+      // options change.)
+      static uint32_t pbrRevision = light_editor::pbrOptions().revision;
+      if (const uint32_t now = light_editor::pbrOptions().revision; now != pbrRevision) {
+        pbrRevision = now;
+        bsp::refreshMaterials();
+      }
       bsp::submit(materialForHash, eye);
     }
 #ifdef PROXY_GAME_PORTAL2

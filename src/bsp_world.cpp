@@ -6134,18 +6134,22 @@ void placeBrushEntities(const float *eye) {
   g_world.brushKeptUnseen = keptUnseen;
 }
 
+std::atomic<bool> g_refreshMaterials{false};
+void refreshMaterials() { g_refreshMaterials = true; }
+
 void submit(MaterialLookup lookup, const float *eye) {
   if (!g_active || !g_world.api)
     return;
+  const bool refresh = g_refreshMaterials.exchange(false);
   const auto &api = *g_world.api;
   const uint64_t frame = g_world.frames++;
   animateSurfaceNormals();
   const bool bindingsChanged = updateCubemapReceivers();
   // Materials resolve once the engine has uploaded their textures (at map
   // load, as a rule): every frame at first, then twice a second.
-  if (bindingsChanged || frame < 600 || frame % 30 == 0)
+  if (bindingsChanged || refresh || frame < 600 || frame % 30 == 0)
     for (auto &m : g_world.materials) {
-      if (m.requiresOwned || (m.resolved && !m.provisional))
+      if (m.requiresOwned || (m.resolved && !m.provisional && !refresh))
         continue;
       // Shown without a map for 600 frames: it stays so.
       if (m.provisional && frame >= 600) {

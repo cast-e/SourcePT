@@ -15,9 +15,9 @@
 //
 // The tab (named "SourcePT" where the runtime lets a plugin name it, and
 // "Plugin" in older ones) is in sections, the runtime's panels where it has
-// them for a plugin: Lighting holds the wrapper's options (particleLights;
-// saved as they change, to openremix/options.txt beside the lights
-// directory), Map lights the editor.
+// them for a plugin: Lighting and Materials hold the wrapper's options
+// (particleLights, pbrOptions; saved as they change, to openremix/options.txt
+// beside the lights directory), Map lights the editor.
 //
 // Everything but takeCommand and particleLights runs on the thread that presents (the light
 // submission and the runtime's UI callbacks).
@@ -51,6 +51,19 @@ void setTeleportAvailable(bool available);
 // particle lights). The tab's option, off unless it was saved on;
 // OPENREMIX_PROXY_PARTICLE_LIGHTS=0 turns them off whatever it says.
 bool particleLights();
+
+// Any thread: the tab's Materials options. toPbr: the PBR conversion of the
+// game's materials (on unless it was saved off; pbr::enabled(), the
+// environment's OPENREMIX_PROXY_PBR=0, turns it off whatever this says).
+// With it, roughness / metallic >= 0: every converted material has that
+// value and not its own (its maps left out); -1: its own. revision changes
+// with each of them.
+struct PbrOptions {
+  bool toPbr = true;
+  float roughness = -1, metallic = -1;
+  uint32_t revision = 0;
+};
+PbrOptions pbrOptions();
 
 // Statistics thread: the editor's state (shaderapi_proxy_slots.txt).
 void dumpStatistics(FILE *out);

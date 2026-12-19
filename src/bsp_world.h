@@ -110,6 +110,10 @@ const std::string &mapName();
 // The BSP world draws the map's overlays: engine overlay draws are dropped.
 bool overlaysActive();
 
+// The next submit finds every material again (the lookup's answer changed:
+// the tab's Materials options).
+void refreshMaterials();
+
 // Resolves materials, builds pending meshes and draws this frame's instances.
 // eye: the main view's camera, for the detail props' distance cut (null:
 // no cut).

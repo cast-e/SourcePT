@@ -5,6 +5,7 @@
 #ifdef PROXY_GAME_GMOD
 #include "diag.h"
 #include "gmod_build.h"
+#include "pbr_rules.h"
 #endif
 
 #include <windows.h>
@@ -194,6 +195,11 @@ std::filesystem::path lightsDirectory() {
 // ---- the wrapper's options ----
 // "openremix-wrapper-options 1", then a line per option: name value.
 std::atomic<bool> g_particleLights{false}; // off until the tab turns them on
+// Materials: the PBR conversion, and a roughness and a metallic for all of it
+// (in hundredths; the sliders' values are kept while their overrides are off).
+std::atomic<bool> g_toPbr{true}, g_roughnessOverride{false}, g_metallicOverride{false};
+std::atomic<int> g_roughness{50}, g_metallic{0};
+std::atomic<uint32_t> g_pbrRevision{0};
 std::once_flag g_optionsRead;
 bool g_particleLightsForcedOff = false;
 std::filesystem::path optionsFile() { return lightsDirectory().parent_path() / L"options.txt"; }
@@ -207,8 +213,20 @@ void readOptions() {
     char line[256], name[64];
     int value = 0;
     while (std::fgets(line, sizeof(line), f))
-      if (std::sscanf(line, "%63s %d", name, &value) == 2 && std::strcmp(name, "particle_lights") == 0)
+      if (std::sscanf(line, "%63s %d", name, &value) != 2)
+        continue;
+      else if (std::strcmp(name, "particle_lights") == 0)
         g_particleLights = value != 0;
+      else if (std::strcmp(name, "to_pbr") == 0)
+        g_toPbr = value != 0;
+      else if (std::strcmp(name, "roughness_override") == 0)
+        g_roughnessOverride = value != 0;
+      else if (std::strcmp(name, "metallic_override") == 0)
+        g_metallicOverride = value != 0;
+      else if (std::strcmp(name, "roughness") == 0)
+        g_roughness = std::clamp(value, 0, 100);
+      else if (std::strcmp(name, "metallic") == 0)
+        g_metallic = std::clamp(value, 0, 100);
     std::fclose(f);
   });
 }
@@ -219,7 +237,11 @@ bool saveOptions() {
   FILE *f = _wfopen(path.c_str(), L"w");
   if (!f)
     return false;
-  std::fprintf(f, "openremix-wrapper-options 1\nparticle_lights %d\n", g_particleLights.load() ? 1 : 0);
+  std::fprintf(f,
+               "openremix-wrapper-options 1\nparticle_lights %d\nto_pbr %d\nroughness_override %d\nroughness %d\n"
+               "metallic_override %d\nmetallic %d\n",
+               g_particleLights.load() ? 1 : 0, g_toPbr.load() ? 1 : 0, g_roughnessOverride.load() ? 1 : 0,
+               g_roughness.load(), g_metallicOverride.load() ? 1 : 0, g_metallic.load());
   std::fclose(f);
   return true;
 }
@@ -237,6 +259,56 @@ void drawOptions() {
                         ? "Off by OPENREMIX_PROXY_PARTICLE_LIGHTS=0 in the environment."
                         : "Fire, glows and other particles that shine by themselves light the scene\n"
                           "(a light per effect). Off: only the map's and the engine's lights do.");
+}
+
+// The Materials section.
+void drawMaterialOptions() {
+  readOptions();
+  const bool forcedOff = !pbr::enabled();
+  const auto checkbox = g_ui.optionCheckbox ? g_ui.optionCheckbox : g_ui.checkbox;
+  bool changed = false;
+  int toPbr = g_toPbr.load() && !forcedOff;
+  if (checkbox("ToPBR", &toPbr) && !forcedOff) {
+    g_toPbr = toPbr != 0;
+    changed = true;
+  }
+  if (g_ui.isItemHovered(0))
+    g_ui.setTooltip(forcedOff ? "Off by OPENREMIX_PROXY_PBR=0 in the environment."
+                              : "The game's materials are converted to PBR ones: their normal maps, and a\n"
+                                "roughness and metalness from their specular settings. Off: plain diffuse.");
+  if (toPbr) {
+    struct Override {
+      const char *label, *slider, *tip;
+      std::atomic<bool> &on;
+      std::atomic<int> &value;
+    } overrides[] = {
+        {"Override roughness", "Roughness", "Every converted material has this roughness, and not its own.",
+         g_roughnessOverride, g_roughness},
+        {"Override metallic", "Metallic", "Every converted material has this metalness, and not its own.",
+         g_metallicOverride, g_metallic},
+    };
+    for (auto &o : overrides) {
+      int on = o.on.load();
+      if (checkbox(o.label, &on)) {
+        o.on = on != 0;
+        changed = true;
+      }
+      if (g_ui.isItemHovered(0))
+        g_ui.setTooltip(o.tip);
+      if (!on)
+        continue;
+      float value = o.value.load() / 100.0f;
+      if (g_ui.sliderFloat(o.slider, &value, 0, 1, "%.2f")) {
+        const int hundredths = std::clamp(int(std::lround(value * 100)), 0, 100);
+        changed |= o.value.exchange(hundredths) != hundredths;
+      }
+    }
+  }
+  if (changed) {
+    ++g_pbrRevision;
+    if (!saveOptions())
+      g_status = "could not write " + optionsFile().string();
+  }
 }
 
 std::filesystem::path mapFile(const std::string &map) {
@@ -670,6 +742,9 @@ void drawPanel(void *) {
   if (beginSection("Lighting"))
     drawOptions();
   endSection();
+  if (beginSection("Materials"))
+    drawMaterialOptions();
+  endSection();
   if (beginSection("Map lights"))
     drawMapLights();
   endSection();
@@ -752,6 +827,18 @@ void sync(float lightScale, float sunScale) {
     g_ui.registerOverlay(&drawOverlay, nullptr);
     g_uiState = "registered";
   }
+}
+
+PbrOptions pbrOptions() {
+  readOptions();
+  PbrOptions o;
+  o.toPbr = g_toPbr.load(std::memory_order_relaxed);
+  if (g_roughnessOverride.load(std::memory_order_relaxed))
+    o.roughness = g_roughness.load(std::memory_order_relaxed) / 100.0f;
+  if (g_metallicOverride.load(std::memory_order_relaxed))
+    o.metallic = g_metallic.load(std::memory_order_relaxed) / 100.0f;
+  o.revision = g_pbrRevision.load(std::memory_order_relaxed);
+  return o;
 }
 
 bool particleLights() {
