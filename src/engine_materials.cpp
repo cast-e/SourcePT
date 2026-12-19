@@ -336,8 +336,8 @@ struct Entry {
   // Refract's $localrefract (Portal 2: read at the first bind): the shader
   // then refracts nothing. It shows $basetexture, a picture of what is behind
   // the glass (a lamp's tubes: glass/glasswindow_refract01), shifted by the
-  // normal map and times $refracttint, without lighting: a light panel. As a
-  // lit surface it was a grey sheet shaded by the room.
+  // normal map and times $refracttint, without lighting: a light panel
+  // (bsp_world's localRefract, which also gives it its glass).
   int16_t localRefract = -1, refractTint = -1;
   bool isLocalRefract = false;
   bool isExoPbr = false;
@@ -503,7 +503,7 @@ void resolve(Entry &e, void *material) {
     void *local = paramAt(e, e.localRefract);
     if (defined(local) && g_varInt(local) != 0) {
       e.isLocalRefract = true;
-      e.kind = Shading::Unlit;
+      e.kind = Shading::SelfIllumBaseAlpha;
     }
   }
   e.isExoPbr = pbr::isScreenspacePbr(shaderLower) && (e.tex1 >= 0 || e.tex2 >= 0);
@@ -522,19 +522,20 @@ void vec3(const Entry &e, int index, float out[3]) {
 void read(Entry &e, Shading &out) {
   void *flagsVar = paramAt(e, e.flags);
   const int flags = flagsVar ? g_varInt(flagsVar) : 0;
+  if (e.isLocalRefract) {
+    // What glows is the picture by its alpha (bsp_world's localRefract);
+    // $refracttint is a gamma value the shader linearizes.
+    out.mode = Shading::SelfIllumBaseAlpha;
+    float tint[3] = {1, 1, 1};
+    vec3(e, e.refractTint, tint);
+    for (int c = 0; c < 3; ++c)
+      out.tint[c] = std::pow(std::max(tint[c], 0.0f), 2.2f);
+    return;
+  }
   if (e.kind == Shading::Unlit) {
     out.mode = Shading::Unlit;
     out.vertexColor = (flags & kFlagVertexColor) != 0;
     out.vertexAlpha = (flags & kFlagVertexAlpha) != 0;
-    if (e.isLocalRefract) {
-      // $refracttint, a gamma value the shader linearizes.
-      float tint[3] = {1, 1, 1};
-      vec3(e, e.refractTint, tint);
-      for (int c = 0; c < 3; ++c)
-        out.tint[c] = std::pow(std::max(tint[c], 0.0f), 2.2f);
-      out.vertexColor = out.vertexAlpha = false;
-      return;
-    }
     // $color x $color2, gamma values the shaders linearize.
     float color[3] = {1, 1, 1}, color2[3] = {1, 1, 1};
     vec3(e, e.color, color);

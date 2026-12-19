@@ -701,6 +701,11 @@ bool parseColor(const std::string &text, float out[3]) {
 // lighting: a light panel, not a sheet of glass. Left unresolved as a Refract
 // material that cannot be imported, it was drawn without a material, a white
 // sheet shaded by the room.
+// The picture's alpha is where the lamp is (its tubes, soft-edged; a tenth
+// around them): what glows is the picture by that alpha, and the dark
+// surround is lit by the room, as in the game, where it stays as dark as the
+// walls. Emitted whole, the surround was a light grey slab in a dark room.
+// The glass over it is smooth, with the material's ribs ($normalmap).
 bool localRefract(KeyValues &kv) {
   return kv.shader == "refract" && kv.values.count("$localrefract") && std::atoi(kv.values["$localrefract"].c_str()) != 0 &&
          kv.values.count("$basetexture") && !kv.values["$basetexture"].empty();
@@ -711,7 +716,7 @@ engine_materials::Shading materialShading(KeyValues &kv, std::vector<uint64_t> &
   Shading out;
   auto number = [&](const char *k) { return kv.values.count(k) ? float(std::atof(kv.values[k].c_str())) : 0.0f; };
   if (localRefract(kv)) {
-    out.mode = Shading::Unlit;
+    out.mode = Shading::SelfIllumBaseAlpha;
     // $refracttint, a gamma value the shader linearizes.
     float tint[3] = {1, 1, 1};
     if (kv.values.count("$refracttint"))
@@ -2540,7 +2545,12 @@ int materialByName(const std::string &name, bool brush) {
     }
     if (emissiveEnabled())
       m.shading = materialShading(kv, m.maskCandidates);
-    if (pbr::enabled() && (m.shading.pbr = materialPbr(kv)).active) {
+    if (localRefract(kv)) {
+      m.shading.base = m.baseTexture;
+      m.shading.pbr.active = true;
+      m.shading.pbr.roughness = 0.12f;
+      m.shading.pbr.normal = lower(kv.values.count("$normalmap") ? kv.values["$normalmap"] : std::string());
+    } else if (pbr::enabled() && (m.shading.pbr = materialPbr(kv)).active) {
       m.shading.base = lower(kv.values["$basetexture"]);
       if (g_world.pbrNames.size() < 60000) {
         const auto &p = m.shading.pbr;
