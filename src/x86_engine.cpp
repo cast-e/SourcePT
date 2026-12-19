@@ -328,7 +328,12 @@ void buildCvarTable() {
       {"mat_displacementmap", 0, true},
       {"mat_drawflat", 0, true},
       {"mat_normalmaps", 0, true},
+#ifndef PROXY_GAME_PORTAL2
+      // (Not Portal 2: the engine binds a lightmap page's paint map, the gels
+      // on its surfaces, only with the page itself. remix_output.cpp's
+      // gelLayerFor.)
       {"mat_fullbright", 1, true},
+#endif
       {"mat_phong", 1, true},
       {"mat_fastnobump", 1, true},
       {"mat_disable_bloom", 1, true},

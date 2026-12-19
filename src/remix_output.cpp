@@ -1228,6 +1228,15 @@ bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4])
 // sheet (1, -1; 0: no).
 const void *additiveOverlayFor();
 int g_overlayDraw = 0;
+#if defined(PROXY_GAME_PORTAL2)
+// Portal 2's gels (gelLayerFor, below the render-target contents). The draw
+// is a painted surface's gel pass: 0 no, 1 yes but its layer is not made yet
+// (the draw is left out), 2 yes, `layer` the texture that stands for the gel
+// on it, read with the lightmap's coordinates. g_gelDraw: onDraw is drawing
+// that layer.
+int gelLayerFor(const Draw &d, const void *&layer);
+bool g_gelDraw = false;
+#endif
 // onDraw: the draw's instance samples its texture at uv x scale + offset
 // (remixapi_InstanceInfoTexcoordTransformEXT), or null.
 const float *g_drawTexcoord = nullptr;
@@ -1995,7 +2004,12 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   auto it = g_textures.find(texture);
   if (it == g_textures.end())
     return nullptr;
+#if defined(PROXY_GAME_PORTAL2)
+  // (A gel layer's shading is its own, not that of a base texture's material.)
+  const PbrMaps maps = pbrMapsFor(*it->second, s, g_gelDraw);
+#else
   const PbrMaps maps = pbrMapsFor(*it->second, s, false);
+#endif
 #endif
   if (masked && !maskHash) {
     // Lit, with the conversion.
@@ -7612,6 +7626,34 @@ void onDraw(const Draw &d) {
       onDraw(film);
       return;
     }
+  // A painted surface's gel pass (gelLayerFor): the gel is paint on the
+  // surface, an alpha decal whose texture is read with the lightmap's
+  // coordinates (TEXCOORD1; the pass has no texture of its own on TEXCOORD0).
+  if (!g_gelDraw && d.blend && d.elements) {
+    const void *layer = nullptr;
+    if (const int gel = gelLayerFor(d, layer)) {
+      if (gel == 2 && findElement(d.elements, D3DDECLUSAGE_TEXCOORD, 1)) {
+        static D3DVERTEXELEMENT9 remapped[65]; // render thread
+        size_t n = 0;
+        for (const D3DVERTEXELEMENT9 *e = d.elements; e->Stream != 0xff && n < 64; ++e, ++n) {
+          remapped[n] = *e;
+          if (e->Usage == D3DDECLUSAGE_TEXCOORD && e->UsageIndex <= 1)
+            remapped[n].UsageIndex = BYTE(1 - e->UsageIndex);
+        }
+        remapped[n] = D3DVERTEXELEMENT9{0xff, 0, D3DDECLTYPE_UNUSED, 0, 0, 0}; // D3DDECL_END
+        Draw paint = d;
+        paint.texture0 = layer;
+        paint.texture1 = nullptr;
+        paint.elements = remapped;
+        paint.alphaTest = false;
+        paint.depthBias = true; // a decal: lifted off the surface it is coplanar with
+        g_gelDraw = true;
+        onDraw(paint);
+        g_gelDraw = false;
+      }
+      return;
+    }
+  }
 #endif
   if (d.texture0 && d.texture1 && d.vsConstants && engine_materials::bound().known &&
       nameStarts(engine_materials::bound().shader, "unlittwotexture"))
@@ -8415,6 +8457,15 @@ void onDraw(const Draw &d) {
     shading = shadingFor(d.texture0, engine_materials::current());
   if (shatteredEdge)
     std::copy_n(shatteredTint, 3, shading.albedo);
+#if defined(PROXY_GAME_PORTAL2)
+  // A gel layer is not the painted material's surface (its normal map, its
+  // roughness): a smooth wet coat.
+  if (g_gelDraw) {
+    shading = {};
+    shading.pbr.active = true;
+    shading.pbr.roughness = 0.15f;
+  }
+#endif
   probeMaterialDraw(d.texture0, engine_materials::current(), shading, additiveDraw, multiply);
   probeShaderDraw(d, shading);
   if (shading.mode == engine_materials::Shading::Unlit)
@@ -12524,6 +12575,244 @@ const void *twoTextureFor(const Draw &d, float texcoord[4]) {
 }
 } // namespace
 
+#if defined(PROXY_GAME_PORTAL2)
+// Portal 2's gels. A painted surface is drawn again by LightmappedGeneric's
+// paint pass (lightmappedpaint_ps: blended, the surface's own material still
+// bound, no texture of the gel on sampler 0), which reads the paint map of
+// the surface's lightmap page (PaintSampler: A8R8G8B8, the page's size, the
+// gel's colour and how much of it is there, at the lightmap's coordinates)
+// and kills what has none. Taken as a draw of sampler 0's texture it was a
+// black sheet over the whole surface, coplanar with it.
+// (The engine binds a page's paint map only with its lightmap: under
+// mat_fullbright 1 it is a 1x1 texture without paint, so that is not forced
+// in Portal 2, x86_engine.cpp.)
+// The layer that stands for a page's gel is made from its paint map as the
+// shader shades it, at kGelScale texels a paint texel: coverage from the
+// paint's amount plus the splat texture's alpha (SplatNormalSampler, read at
+// 40 x 20 times the coordinates: the ragged edge), and towards the edge the
+// colour thins to a grey of half its brightness. When the paint map changes
+// only the layer's texels around the change are made and sent again. Its
+// shading is a smooth coat's (onDraw). Render thread.
+struct GelPage {
+  uint32_t version = ~0u, splatVersion = ~0u;
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> map;   // the paint map the layer was made from
+  std::vector<uint8_t> image; // the layer: B8G8R8A8 rows, kGelScale times the map's size
+};
+struct GelSamplers {
+  int paint = -1, splat = -1;
+};
+constexpr uint32_t kGelScale = 4;
+std::unordered_map<const void *, std::unique_ptr<GelPage>> g_gelPages; // by paint map texture
+shader_tables::Cache<GelSamplers> g_gelShaders;
+// Since the last dump.
+uint32_t g_gelDraws = 0, g_gelImages = 0, g_gelParts = 0, g_gelWaiting = 0, g_gelUnread = 0;
+uint64_t g_gelTexels = 0, g_usGel = 0;
+namespace {
+// The layer's texels over paint texels [x0, x1) x [y0, y1).
+void composeGel(GelPage &page, const std::vector<uint8_t> &noise, uint32_t noiseWidth, uint32_t noiseHeight,
+                uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+  static float linear[256];
+  static uint8_t encoded[4097];
+  if (!encoded[4096]) {
+    for (int i = 0; i < 256; ++i) {
+      const float c = i / 255.f;
+      linear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    for (int i = 0; i <= 4096; ++i) {
+      const float v = i / 4096.f;
+      encoded[i] = uint8_t((v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f) * 255 + 0.5f);
+    }
+  }
+  const uint32_t width = page.width, height = page.height, outWidth = width * kGelScale, outHeight = height * kGelScale;
+  const uint8_t *map = page.map.data();
+  const auto smooth = [](float x) { return x * x * (3 - 2 * x); };
+  for (uint32_t y = y0 * kGelScale; y < y1 * kGelScale; ++y) {
+    // The paint map's texels, filtered as the sampler does (clamped).
+    const float sy = std::clamp((y + 0.5f) / kGelScale - 0.5f, 0.f, float(height - 1));
+    const uint32_t ya = uint32_t(sy), yb = std::min(ya + 1, height - 1);
+    const float fy = sy - ya;
+    uint8_t *out = page.image.data() + (size_t(y) * outWidth + size_t(x0) * kGelScale) * 4;
+    for (uint32_t x = x0 * kGelScale; x < x1 * kGelScale; ++x, out += 4) {
+      const float sx = std::clamp((x + 0.5f) / kGelScale - 0.5f, 0.f, float(width - 1));
+      const uint32_t xa = uint32_t(sx), xb = std::min(xa + 1, width - 1);
+      const float fx = sx - xa;
+      const uint8_t *texel[4] = {map + (size_t(ya) * width + xa) * 4, map + (size_t(ya) * width + xb) * 4,
+                                 map + (size_t(yb) * width + xa) * 4, map + (size_t(yb) * width + xb) * 4};
+      out[0] = out[1] = out[2] = out[3] = 0;
+      if (!(texel[0][3] | texel[1][3] | texel[2][3] | texel[3][3]))
+        continue; // no gel near
+      const float weight[4] = {(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy};
+      float amount = 0, colour[3] = {};
+      for (int k = 0; k < 4; ++k) {
+        const float share = weight[k] * texel[k][3] / 255.f;
+        amount += share;
+        // The colour of the gel that is there: a texel without gel is black.
+        for (int c = 0; c < 3; ++c)
+          colour[c] += share * linear[texel[k][2 - c]];
+      }
+      if (amount < 0.01f)
+        continue;
+      for (float &c : colour)
+        c /= amount;
+      float ragged = 0.5f;
+      if (!noise.empty()) {
+        // The splat texture's alpha, filtered: 40 x 20 times across the page.
+        const float u = (x + 0.5f) / outWidth * 40 * noiseWidth - 0.5f, v = (y + 0.5f) / outHeight * 20 * noiseHeight - 0.5f;
+        const float fu = u - std::floor(u), fv = v - std::floor(v);
+        const uint32_t ua = uint32_t(int64_t(std::floor(u)) & int64_t(noiseWidth - 1)), ub = (ua + 1) & (noiseWidth - 1),
+                       va = uint32_t(int64_t(std::floor(v)) & int64_t(noiseHeight - 1)), vb = (va + 1) & (noiseHeight - 1);
+        const auto at = [&](uint32_t nx, uint32_t ny) { return noise[(size_t(ny) * noiseWidth + nx) * 4 + 3] / 255.f; };
+        ragged = (at(ua, va) * (1 - fu) + at(ub, va) * fu) * (1 - fv) + (at(ua, vb) * (1 - fu) + at(ub, vb) * fu) * fv;
+      }
+      const float both = amount + ragged;
+      const float cover = smooth(std::clamp((both * 0.5f - 0.4f) * 20, 0.f, 1.f));
+      if (cover <= 0)
+        continue;
+      const float body = smooth(std::clamp((both * 0.5f - 0.34f) * 3.4482758f, 0.f, 1.f));
+      const float grey = 0.5f * (0.299f * colour[0] + 0.587f * colour[1] + 0.114f * colour[2]);
+      for (int c = 0; c < 3; ++c)
+        out[2 - c] = encoded[int(std::clamp(grey + body * (colour[c] - grey), 0.f, 1.f) * 4096)];
+      out[3] = uint8_t(cover * 255 + 0.5f);
+    }
+  }
+  g_gelTexels += uint64_t(x1 - x0) * (y1 - y0) * kGelScale * kGelScale;
+}
+
+int gelLayerFor(const Draw &d, const void *&layer) {
+  if (!d.textures || !d.pixelShader || d.srcBlend != D3DBLEND_SRCALPHA || d.dstBlend != D3DBLEND_INVSRCALPHA)
+    return 0;
+  const GelSamplers *samplers = shader_tables::lookup<GelSamplers>(
+      g_gelShaders, d.pixelShader, [](const std::vector<uint32_t> &code) {
+        GelSamplers s;
+        shader_tables::ConstantTable table;
+        if (shader_tables::parse(code, table)) {
+          s.paint = table.sampler("PaintSampler");
+          s.splat = table.sampler("SplatNormalSampler");
+        }
+        return s;
+      });
+  if (!samplers || samplers->paint < 0 || samplers->paint >= 16)
+    return 0;
+  std::lock_guard<std::recursive_mutex> lock(g_textureLock); // g_gelPages: onTextureReleased
+  ++g_gelDraws;
+  const void *paint = d.textures[samplers->paint];
+  const void *splat = samplers->splat >= 0 && samplers->splat < 16 ? d.textures[samplers->splat] : nullptr;
+  uint32_t width = 0, height = 0, version = 0, splatWidth = 0, splatHeight = 0, splatVersion = 0;
+  bool bgra = false, splatBgra = false;
+  if (!paint || !texturePixels(paint, width, height, version, bgra, nullptr) || !bgra || width < 2 || height < 2 ||
+      uint64_t(width) * height > 1024u * 1024u) {
+    ++g_gelUnread; // no page (mat_fullbright's 1x1), or contents the proxy did not see
+    return 1;
+  }
+  // (Its sides powers of two: it repeats.)
+  if (splat && (!texturePixels(splat, splatWidth, splatHeight, splatVersion, splatBgra, nullptr) || !splatWidth ||
+                !splatHeight || (splatWidth & (splatWidth - 1)) || (splatHeight & (splatHeight - 1))))
+    splat = nullptr;
+  auto &slot = g_gelPages[paint];
+  if (!slot)
+    slot = std::make_unique<GelPage>();
+  GelPage &page = *slot;
+  const void *key = &page;
+  const auto record = g_textures.find(key);
+  const bool made = record != g_textures.end() && record->second;
+  if (page.version != version || page.splatVersion != (splat ? splatVersion : 0) || page.width != width ||
+      page.height != height) {
+    LARGE_INTEGER t0, t1, frequency;
+    QueryPerformanceCounter(&t0);
+    std::vector<uint8_t> map, noise;
+    if (!texturePixels(paint, width, height, version, bgra, &map) || map.size() != size_t(width) * height * 4) {
+      ++g_gelUnread;
+      return made ? (layer = key, 2) : 1;
+    }
+    if (splat && (!texturePixels(splat, splatWidth, splatHeight, splatVersion, splatBgra, &noise) ||
+                  noise.size() != size_t(splatWidth) * splatHeight * 4)) {
+      splat = nullptr;
+      noise.clear();
+    }
+    const uint32_t outWidth = width * kGelScale, outHeight = height * kGelScale;
+    const bool whole = page.width != width || page.height != height || page.map.size() != map.size() ||
+                       page.splatVersion != (splat ? splatVersion : 0) ||
+                       page.image.size() != size_t(outWidth) * outHeight * 4;
+    // What changed of the paint map: gel lands a splash at a time, and only
+    // the layer's texels around those are made and sent again.
+    uint32_t x0 = 0, y0 = 0, x1 = width, y1 = height;
+    if (!whole) {
+      const size_t row = size_t(width) * 4;
+      while (y0 < y1 && !std::memcmp(&map[y0 * row], &page.map[y0 * row], row))
+        ++y0;
+      while (y1 > y0 && !std::memcmp(&map[(y1 - 1) * row], &page.map[(y1 - 1) * row], row))
+        --y1;
+      const auto column = [&](uint32_t x) {
+        for (uint32_t y = y0; y < y1; ++y)
+          if (std::memcmp(&map[y * row + size_t(x) * 4], &page.map[y * row + size_t(x) * 4], 4))
+            return true;
+        return false;
+      };
+      while (x0 < x1 && !column(x0))
+        ++x0;
+      while (x1 > x0 && !column(x1 - 1))
+        --x1;
+    }
+    page.version = version;
+    page.splatVersion = splat ? splatVersion : 0;
+    if (x0 < x1 && y0 < y1) {
+      // A layer texel reads the paint texels on both sides of it.
+      x0 = x0 ? x0 - 1 : 0, y0 = y0 ? y0 - 1 : 0, x1 = std::min(x1 + 1, width), y1 = std::min(y1 + 1, height);
+      page.width = width;
+      page.height = height;
+      page.map = std::move(map);
+      if (whole)
+        page.image.assign(size_t(outWidth) * outHeight * 4, 0);
+      composeGel(page, noise, splatWidth, splatHeight, x0, y0, x1, y1);
+      const uint32_t left = x0 * kGelScale, top = y0 * kGelScale, partWidth = (x1 - x0) * kGelScale,
+                     partHeight = (y1 - y0) * kGelScale;
+      bool sent = false;
+      if (const auto update = targetUpdateEntry();
+          update && made && !whole && record->second->dynamic && record->second->width == outWidth &&
+          record->second->height == outHeight) {
+        std::vector<uint8_t> part(size_t(partWidth) * partHeight * 4);
+        for (uint32_t y = 0; y < partHeight; ++y)
+          std::memcpy(&part[size_t(y) * partWidth * 4], &page.image[(size_t(top + y) * outWidth + left) * 4],
+                      size_t(partWidth) * 4);
+        sent = update(record->second->texture, left, top, partWidth, partHeight, REMIXAPI_FORMAT_B8G8R8A8_SRGB,
+                      part.data(), partWidth * 4) == REMIXAPI_ERROR_CODE_SUCCESS;
+        g_gelParts += sent;
+      }
+      if (!sent) {
+        ++g_gelImages;
+        onTargetPixels(key, outWidth, outHeight, D3DFMT_A8R8G8B8, page.image.data(), outWidth * 4);
+      }
+    }
+    QueryPerformanceCounter(&t1);
+    QueryPerformanceFrequency(&frequency);
+    g_usGel += uint64_t((t1.QuadPart - t0.QuadPart) * 1000000 / frequency.QuadPart);
+    // Dev aid (OPENREMIX_PROXY_GEL_DUMP=1): each paint map as it was first
+    // read, to bin/gel_<width>x<height>_<n>.bgra.
+    static const bool dump = [] {
+      char v[8] = {};
+      return GetEnvironmentVariableA("OPENREMIX_PROXY_GEL_DUMP", v, sizeof(v)) && v[0] == '1';
+    }();
+    static int dumped = 0;
+    if (dump && whole && dumped < 8) {
+      wchar_t name[64];
+      swprintf(name, 64, L"\\gel_%ux%u_%d.bgra", width, height, dumped++);
+      if (FILE *f = _wfopen((g_moduleDir + name).c_str(), L"wb")) {
+        fwrite(page.map.data(), 1, page.map.size(), f);
+        fclose(f);
+      }
+    }
+  }
+  if (!made) {
+    ++g_gelWaiting; // its record is made after Present
+    return 1;
+  }
+  layer = key;
+  return 2;
+}
+} // namespace
+#endif
+
 // An additive lit material drawn as path-traced glass (bsp_world's
 // additiveGlass) still has a picture: the game adds texture x alpha x light
 // over what is behind (a breakable pane's frosting with clear stripes along
@@ -13007,6 +13296,16 @@ void onTextureReleased(const void *texture) {
   g_pendingTextures.erase(texture);
 #if defined(PROXY_GAME_PORTAL2)
   forgetVideoTexture(texture);
+  if (const auto gel = g_gelPages.find(texture); gel != g_gelPages.end()) {
+    // The page's layer goes with its paint map.
+    const void *key = gel->second.get();
+    g_textures.erase(key);
+    g_cpuTextures.erase(key);
+    g_targetPixels.erase(std::remove_if(g_targetPixels.begin(), g_targetPixels.end(),
+                                        [key](const TargetPixels &t) { return t.texture == key; }),
+                         g_targetPixels.end());
+    g_gelPages.erase(gel);
+  }
 #endif
   auto cpu = g_cpuTextures.find(texture);
   if (cpu != g_cpuTextures.end()) {
@@ -13706,6 +14005,18 @@ void dumpStatistics(FILE *out) {
           g_stats.haloGroups.exchange(0) / f, g_stats.haloSources.exchange(0) / f, g_stats.maskGroups.exchange(0) / f,
           g_stats.maskSources.exchange(0) / f, g_stats.maskOverlays.exchange(0) / f, g_stats.maskUi.exchange(0) / f,
           g_stats.maskCuts.exchange(0) / f);
+#if defined(PROXY_GAME_PORTAL2)
+  if (g_gelDraws) {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    fprintf(out, "   gels (LightmappedGeneric's paint pass): %.1f draws per frame, pages %zu | layers sent whole %u, in "
+                 "part %u; %.2f Mtexels made, %.2f ms per frame | left out: layer not made yet %.1f, paint map not "
+                 "read (no page, or contents not seen) %.1f\n",
+            std::exchange(g_gelDraws, 0u) / f, g_gelPages.size(), std::exchange(g_gelImages, 0u),
+            std::exchange(g_gelParts, 0u), std::exchange(g_gelTexels, 0ull) / 1e6,
+            std::exchange(g_usGel, 0ull) / f / 1000, std::exchange(g_gelWaiting, 0u) / f,
+            std::exchange(g_gelUnread, 0u) / f);
+  }
+#endif
   if (const double energy = g_stats.tracedEnergy.exchange(0) / f; energy > 0)
     fprintf(out, "   light bridges (SolidEnergy, effects/projected_wall) traced with the runtime's SolidEnergy "
                  "(OPENREMIX_PROXY_SOLID_ENERGY): %.1f per frame | lights (OPENREMIX_PROXY_SOLID_ENERGY_LIGHT %.2f): "
