@@ -6180,6 +6180,11 @@ void submit(MaterialLookup lookup, const float *eye) {
         if (m.provisional) {
           m.maskDropped = m.blendDropped = m.provisional = false;
           ++m.completed;
+        } else if (m.resolved && ref.handle != m.ref.handle) {
+          // Found again as another one (refreshMaterials): the meshes with
+          // it are rebuilt. They kept the old one, which goes once nothing
+          // holds it: the map's surfaces without a material, white.
+          ++m.completed;
         }
         m.ref = std::move(ref);
         m.resolved = true;
