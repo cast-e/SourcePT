@@ -12867,51 +12867,66 @@ int gelLayerFor(const Draw &d, const void *&layer, uint64_t &normalTexture) {
                        page.splatVersion != (splat ? splatVersion : 0) ||
                        page.image.size() != size_t(outWidth) * outHeight * 4;
     // What changed of the paint map: gel lands a splash at a time, and only
-    // the layer's texels around those are made and sent again.
-    uint32_t x0 = 0, y0 = 0, x1 = width, y1 = height;
+    // the layer's texels around those are made and sent again, a run of
+    // kGelTile-texel tiles at a time. (One box around all that changed was
+    // most of the page when splashes landed apart in it, as a dropper's do:
+    // tens of megabytes sent for each, and a frame of 60 ms.)
+    constexpr uint32_t kGelTile = 32;
+    const uint32_t tilesX = (width + kGelTile - 1) / kGelTile, tilesY = (height + kGelTile - 1) / kGelTile;
+    std::vector<uint8_t> changed(size_t(tilesX) * tilesY, whole ? 1 : 0);
+    bool any = whole;
     if (!whole) {
       const size_t row = size_t(width) * 4;
-      while (y0 < y1 && !std::memcmp(&map[y0 * row], &page.map[y0 * row], row))
-        ++y0;
-      while (y1 > y0 && !std::memcmp(&map[(y1 - 1) * row], &page.map[(y1 - 1) * row], row))
-        --y1;
-      const auto column = [&](uint32_t x) {
-        for (uint32_t y = y0; y < y1; ++y)
-          if (std::memcmp(&map[y * row + size_t(x) * 4], &page.map[y * row + size_t(x) * 4], 4))
-            return true;
-        return false;
-      };
-      while (x0 < x1 && !column(x0))
-        ++x0;
-      while (x1 > x0 && !column(x1 - 1))
-        --x1;
+      for (uint32_t y = 0; y < height; ++y) {
+        if (!std::memcmp(&map[y * row], &page.map[y * row], row))
+          continue;
+        for (uint32_t tx = 0; tx < tilesX; ++tx) {
+          const uint32_t x = tx * kGelTile, span = std::min(kGelTile, width - x);
+          if (std::memcmp(&map[y * row + size_t(x) * 4], &page.map[y * row + size_t(x) * 4], size_t(span) * 4))
+            changed[size_t(y / kGelTile) * tilesX + tx] = 1, any = true;
+        }
+      }
     }
     page.version = version;
     page.splatVersion = splat ? splatVersion : 0;
-    if (x0 < x1 && y0 < y1) {
-      // A layer texel reads the paint texels on both sides of it.
-      x0 = x0 ? x0 - 1 : 0, y0 = y0 ? y0 - 1 : 0, x1 = std::min(x1 + 1, width), y1 = std::min(y1 + 1, height);
+    if (any) {
       page.width = width;
       page.height = height;
       page.map = std::move(map);
-      if (whole)
+      const auto update = targetUpdateEntry();
+      bool parts = update && made && !whole && record->second->dynamic && record->second->width == outWidth &&
+                   record->second->height == outHeight;
+      if (whole) {
         page.image.assign(size_t(outWidth) * outHeight * 4, 0);
-      composeGel(page, noise, splatWidth, splatHeight, x0, y0, x1, y1);
-      const uint32_t left = x0 * kGelScale, top = y0 * kGelScale, partWidth = (x1 - x0) * kGelScale,
-                     partHeight = (y1 - y0) * kGelScale;
-      bool sent = false;
-      if (const auto update = targetUpdateEntry();
-          update && made && !whole && record->second->dynamic && record->second->width == outWidth &&
-          record->second->height == outHeight) {
-        std::vector<uint8_t> part(size_t(partWidth) * partHeight * 4);
-        for (uint32_t y = 0; y < partHeight; ++y)
-          std::memcpy(&part[size_t(y) * partWidth * 4], &page.image[(size_t(top + y) * outWidth + left) * 4],
-                      size_t(partWidth) * 4);
-        sent = update(record->second->texture, left, top, partWidth, partHeight, REMIXAPI_FORMAT_B8G8R8A8_SRGB,
-                      part.data(), partWidth * 4) == REMIXAPI_ERROR_CODE_SUCCESS;
-        g_gelParts += sent;
+        composeGel(page, noise, splatWidth, splatHeight, 0, 0, width, height);
       }
-      if (!sent) {
+      std::vector<uint8_t> part;
+      for (uint32_t ty = 0; ty < tilesY && !whole; ++ty)
+        for (uint32_t tx = 0; tx < tilesX; ++tx) {
+          if (!changed[size_t(ty) * tilesX + tx])
+            continue;
+          uint32_t end = tx + 1;
+          while (end < tilesX && changed[size_t(ty) * tilesX + end])
+            ++end;
+          // A layer texel reads the paint texels on both sides of it.
+          const uint32_t x0 = tx * kGelTile ? tx * kGelTile - 1 : 0, y0 = ty * kGelTile ? ty * kGelTile - 1 : 0,
+                         x1 = std::min(end * kGelTile + 1, width), y1 = std::min((ty + 1) * kGelTile + 1, height);
+          tx = end;
+          composeGel(page, noise, splatWidth, splatHeight, x0, y0, x1, y1);
+          if (!parts)
+            continue;
+          const uint32_t left = x0 * kGelScale, top = y0 * kGelScale, partWidth = (x1 - x0) * kGelScale,
+                         partHeight = (y1 - y0) * kGelScale;
+          part.resize(size_t(partWidth) * partHeight * 4);
+          for (uint32_t y = 0; y < partHeight; ++y)
+            std::memcpy(&part[size_t(y) * partWidth * 4], &page.image[(size_t(top + y) * outWidth + left) * 4],
+                        size_t(partWidth) * 4);
+          // (One refused: the whole layer is sent, below.)
+          parts = update(record->second->texture, left, top, partWidth, partHeight, REMIXAPI_FORMAT_B8G8R8A8_SRGB,
+                         part.data(), partWidth * 4) == REMIXAPI_ERROR_CODE_SUCCESS;
+          g_gelParts += parts;
+        }
+      if (!parts) {
         ++g_gelImages;
         onTargetPixels(key, outWidth, outHeight, D3DFMT_A8R8G8B8, page.image.data(), outWidth * 4);
       }
