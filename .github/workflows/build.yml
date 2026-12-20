@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: proxy
+          # deps/openvr (the HL2VR OpenVR stand-in's headers).
+          submodules: true
 
       - name: Check out OpenRemix headers
         uses: actions/checkout@v4
@@ -116,6 +118,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: proxy
+          # deps/openvr (the HL2VR OpenVR stand-in's headers).
+          submodules: true
 
       - name: Check out OpenRemix headers
         uses: actions/checkout@v4
