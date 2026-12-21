@@ -7,13 +7,18 @@
 Path tracing for Source games, powered by [OpenRemix](https://github.com/OpenRenderCollective/OpenRemix).
 
 ---
-### Tested and Supported Games
+
+> [!IMPORTANT]  
+> **Supported** games are titles that are verified to be fully playable with little to no issues. **Tested** games run but are either not fully verified or have substantial issues.
+### Supported Games
 * Garry's Mod
+* Portal 2
+
+### Tested Games
 * Left 4 Dead 2
 * SFM
 * Half-Life 2 RTX
 * Portal with RTX
-* Portal 2
 * Fistful of Frags
 * Source SDK 2013 Multiplayer (x64 and x32)
   * Team Fortress 2 (x64)
