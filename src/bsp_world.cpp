@@ -1272,6 +1272,7 @@ struct World {
   uint32_t brushFaces = 0, brushTriangles = 0, brushTranslucentFaces = 0;
   // Models left to the engine: in the 3D skybox, with displacements or water.
   uint32_t brushLeftSky = 0, brushLeftOther = 0;
+  uint32_t brushNothing = 0; // no opaque face: triggers, clips, translucent ones
   // Since the last dump: instances added, moved or shown, hidden, removed;
   // runtime calls refused. Shown at the last frame.
   uint64_t brushAdded = 0, brushChanged = 0, brushHidden = 0, brushRemoved = 0, brushRefused = 0;
@@ -1862,7 +1863,10 @@ bool loadPropModel(const std::string &path, int skin, PropModel &out, bool lit =
     out.parts.clear();
   }
   // Fully decoded additive-only models stay with the engine and do not occlude the bake.
-  return complete && (!out.parts.empty() || (out.additiveEngineParts != 0 && !out.missingBakeOccluders));
+  // Nothing built, but every part left to the engine on purpose (a material
+  // animated by its proxies, a translucent one): not a failure. What a map
+  // bake lacks by that is told by missingBakeOccluders.
+  return complete && (!out.parts.empty() || out.engineParts);
 }
 
 uint64_t propCell(const float origin[3]) {
@@ -5111,7 +5115,8 @@ bool build(const Bsp &bsp) {
       triangleTotal += uint32_t(corners.size() - 2);
     }
     if (!usable || brush.groups.empty()) {
-      ++(sky ? g_world.brushLeftSky : g_world.brushLeftOther);
+      const bool nothing = source.numFaces <= 0 || usable;
+      ++(sky ? g_world.brushLeftSky : nothing ? g_world.brushNothing : g_world.brushLeftOther);
       continue;
     }
     g_world.brushFaces += faceTotal;
@@ -7168,18 +7173,21 @@ void dumpStatistics(FILE *out) {
     resolved += m.resolved;
   for (auto &[key, group] : g_world.groups)
     meshes += group.mesh != nullptr;
+  uint32_t propModelsLeft = 0;
+  for (const auto &[key, model] : g_world.propModels)
+    propModelsLeft += model.parts.empty() && model.engineParts;
   fprintf(out, "   lamps behind glass ($localrefract): %u model parts set back behind a sheet\n", g_world.lampFaces);
   fprintf(out,
           "   BSP world %s: faces %u displacements %u (sky %u) triangles %u | materials %u/%zu resolved | groups %zu "
           "(meshes %u) | left to the engine: translucent %u, ignored %u | rtx.conf-ignored brush materials kept %u | sky camera %d | corners with smoothed normals %u\n"
-          "   BSP static props: %zu placements (%u in the 3D skybox, %u of them told by their leaves), %zu models (%u failed), %u parts | overlays %u "
+          "   BSP static props: %zu placements (%u in the 3D skybox, %u of them told by their leaves), %zu models (%u failed, %u whole left to the engine), %u parts | overlays %u "
           "(%u triangles, %zu groups) | func_lod brushes %u (%u faces; left to the engine %u) | water materials %u | surface normal textures %u (animated %u; "
           "water optional via OPENREMIX_PROXY_WATER_NORMALS), water downward faces left out %u%s%s | mirrors (reflective glass) %u, of brush entities %u%s\n",
 
           g_world.map.c_str(), g_world.faces, g_world.displacements, g_world.skyFaces, g_world.triangles, resolved,
           g_world.materials.size(), g_world.groups.size(), meshes, g_world.skippedTranslucent, g_world.skippedIgnored, g_world.keptIgnored,
           int(g_world.skyCamera), g_world.smoothNormals, g_world.props.size(), g_world.skyProps, g_world.skyPropsByLeaf, g_world.propModels.size(),
-          g_world.propModelsFailed, g_world.propParts, g_world.overlays, g_world.overlayTriangles,
+          g_world.propModelsFailed, propModelsLeft, g_world.propParts, g_world.overlays, g_world.overlayTriangles,
           g_world.overlayGroups.size(), g_world.lodEntities, g_world.lodFaces, g_world.lodLeft, g_world.waterMaterials, g_world.surfaceNormalCount, g_world.surfaceNormalAnimated,
 
           g_world.waterDownFaces,
@@ -7335,11 +7343,11 @@ void dumpStatistics(FILE *out) {
           g_world.sealedLights, g_world.unsealExamples.c_str());
   fprintf(out,
           "   BSP brush entities (OPENREMIX_PROXY_BSP_BRUSH_ENTITIES): %zu models built (%u faces, %u triangles; "
-          "translucent faces left to the engine %u) | models left to the engine: 3D skybox %u, displacement or water %u "
+          "translucent faces left to the engine %u) | models left to the engine: 3D skybox %u, displacement or water %u; no opaque faces (triggers, clips, translucent) %u "
           "| entities placed %zu, shown %u (%u of them kept while the camera cannot see their place) | engine draws taken %llu | instances added %llu, moved or shown %llu, "
           "hidden %llu, removed %llu, refused %llu\n",
           g_world.brushModels.size(), g_world.brushFaces, g_world.brushTriangles, g_world.brushTranslucentFaces,
-          g_world.brushLeftSky, g_world.brushLeftOther, g_world.brushInstances.size(), g_world.brushShown,
+          g_world.brushLeftSky, g_world.brushLeftOther, g_world.brushNothing, g_world.brushInstances.size(), g_world.brushShown,
           g_world.brushKeptUnseen,
           (unsigned long long)g_brushTaken.exchange(0), (unsigned long long)std::exchange(g_world.brushAdded, 0),
           (unsigned long long)std::exchange(g_world.brushChanged, 0),

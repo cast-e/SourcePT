@@ -18,6 +18,9 @@
 #include "light_editor.h"
 #include "remix_output.h"
 #include "remix_ui.h"
+#ifdef PROXY_GAME_SOURCE_ENGINE
+#include "source_engine.h"
+#endif
 #ifdef PROXY_X86_ENGINE
 #include "x86_engine.h"
 #endif
@@ -1049,6 +1052,9 @@ DWORD WINAPI statisticsThread(void *) {
       proxy::engine_patches::dumpStatistics(f);
       proxy::engine_nocull::dumpStatistics(f);
       proxy::engine_lights::dumpStatistics(f);
+#ifdef PROXY_GAME_SOURCE_ENGINE
+      proxy::source_engine::dumpStatistics(f);
+#endif
       proxy::engine_shadows::dumpStatistics(f);
       proxy::engine_mirrors::dumpStatistics(f);
       proxy::light_editor::dumpStatistics(f);

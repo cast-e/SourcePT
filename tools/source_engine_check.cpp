@@ -112,6 +112,57 @@ void slot(const pe::Module &m, const char *typeName, unsigned index, const char 
               elsewhere.empty() ? "no slot" : elsewhere.c_str());
 }
 
+// A struct's member by its type in the .pdb: where `path` (member by member)
+// is, from the struct's start.
+void field(const pe::Module &m, const char *typeName, std::vector<std::string> path, size_t expected) {
+  if (!m.base)
+    return;
+  const HANDLE process = GetCurrentProcess();
+  alignas(SYMBOL_INFO) char buffer[sizeof(SYMBOL_INFO) + 512] = {};
+  auto *symbol = reinterpret_cast<SYMBOL_INFO *>(buffer);
+  symbol->SizeOfStruct = sizeof(SYMBOL_INFO);
+  symbol->MaxNameLen = 511;
+  bool found = SymGetTypeFromName(process, m.base, typeName, symbol) != 0;
+  ULONG type = symbol->TypeIndex;
+  size_t offset = 0;
+  std::string name = typeName;
+  for (const std::string &member : path) {
+    name += "." + member;
+    DWORD count = 0;
+    if (!found || !SymGetTypeInfo(process, m.base, type, TI_GET_CHILDRENCOUNT, &count) || !count) {
+      found = false;
+      break;
+    }
+    std::vector<ULONG> list(2 + count);
+    auto *children = reinterpret_cast<TI_FINDCHILDREN_PARAMS *>(list.data());
+    children->Count = count;
+    children->Start = 0;
+    found = false;
+    if (!SymGetTypeInfo(process, m.base, type, TI_FINDCHILDREN, children))
+      break;
+    for (DWORD i = 0; i < count && !found; ++i) {
+      WCHAR *wide = nullptr;
+      if (!SymGetTypeInfo(process, m.base, children->ChildId[i], TI_GET_SYMNAME, &wide) || !wide)
+        continue;
+      const std::string own(wide, wide + wcslen(wide));
+      LocalFree(wide);
+      DWORD at = 0;
+      if (own != member || !SymGetTypeInfo(process, m.base, children->ChildId[i], TI_GET_OFFSET, &at) ||
+          !SymGetTypeInfo(process, m.base, children->ChildId[i], TI_GET_TYPEID, &type))
+        continue;
+      offset += at;
+      found = true;
+    }
+  }
+  if (found && offset == expected) {
+    std::printf("  ok    %s +0x%zx\n", name.c_str(), offset);
+    return;
+  }
+  ++g_failures;
+  std::printf(found ? "  WRONG %s: expected +0x%zx, it is at +0x%zx\n" : "  WRONG %s: expected +0x%zx, not found\n",
+              name.c_str(), expected, offset);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -184,6 +235,17 @@ int main(int argc, char **argv) {
   slot(materials, kVar, 27, "GetFloatValueInternal");
   slot(materials, kVar, 29, "GetVecValueInternal");
   slot(engine, ".?AVCVRenderView@@", 13, "DrawWorldLists");
+  constexpr char kView[] = ".?AVCVRenderView@@";
+  slot(engine, kView, source_engine::kSlotDrawBrushModel, "DrawBrushModel");
+  slot(engine, kView, source_engine::kSlotGetBlend, "GetBlend");
+  slot(engine, kView, source_engine::kSlotGetColorModulation, "GetColorModulation");
+  slot(engine, kView, source_engine::kSlotBuildWorldLists, "BuildWorldLists");
+  slot(engine, kView, source_engine::kSlotDrawBrushModelEx, "DrawBrushModelEx");
+  for (const char *context : {".?AVCMatRenderContext@@", ".?AVCMatQueuedRenderContext@@"})
+    slot(materials, context, source_engine::kSlotGetRenderTarget, "GetRenderTarget");
+  slot(shaderApi, ".?AVCHardwareConfig@@", source_engine::kSlotGetHDREnabled, "GetHDREnabled");
+  field(engine, "model_t", {"brush", "firstmodelsurface"}, source_engine::kModelFirstSurface);
+  field(engine, "model_t", {"brush", "nummodelsurfaces"}, source_engine::kModelSurfaceCount);
   slot(engine, ".?AVCEngineClient@@", source_engine::kSlotCullBox, "CullBox");
   slot(engine, ".?AVCEngineClient@@", 44, "LightStyleValue");
   slot(engine, ".?AVCVEfx@@", 6, "CL_GetActiveDLights");

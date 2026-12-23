@@ -1,5 +1,9 @@
 #include "engine_lights.h"
 
+#ifdef PROXY_GAME_SOURCE_ENGINE
+#include "source_engine.h"
+#endif
+
 #include "engine_materials.h"
 #include "game.h"
 #if defined(PROXY_GAME_GMOD)
@@ -379,7 +383,8 @@ bool fromDLight(const DLight &d, Light &l) {
 // (SetFlashLightColorFromState: scale 0.25 with HDR), fading out over the
 // last 40% of m_FarZ. The path tracer has inverse-square lights only: the
 // irradiance is matched at a reference distance (a quarter of m_FarZ, 64 to
-// 256 units; OPENREMIX_PROXY_PROJECTED_REFERENCE) and falls off by 1/d^2
+// 256 units, 100 in the source-built engine;
+// OPENREMIX_PROXY_PROJECTED_REFERENCE) and falls off by 1/d^2
 // around it. The cookie texture (env_projectedtexture's, a lamp tool's) is
 // passed with the projection's up vector and FOV; until the runtime has it,
 // the frustum becomes its inscribed cone (half the larger FOV) with the outer
@@ -396,8 +401,21 @@ bool fromDLight(const DLight &d, Light &l) {
 // shaders scale by r_flashlightbrightness (0.25, its default) and the state's
 // m_fBrightnessScale (env_projectedtexture's brightnessscale) as well.
 bool fromProjected(const FlashlightState &s, Light &l) {
-  static const float brightness = 0.25f * envScale("OPENREMIX_PROXY_PROJECTED_SCALE", 1.0f);
-  static const float fixedReference = envScale("OPENREMIX_PROXY_PROJECTED_REFERENCE", 0.0f);
+  static const float userScale = envScale("OPENREMIX_PROXY_PROJECTED_SCALE", 1.0f);
+#ifdef PROXY_GAME_SOURCE_ENGINE
+  const float brightness = source_engine::projectedLightScale() * userScale; // by the map
+#else
+  const float brightness = 0.25f * userScale;
+#endif
+#ifdef PROXY_GAME_SOURCE_ENGINE
+  // Where the flashlight's 100 / d reaches the shaders' limit of 1: matched
+  // farther out, 1/d^2 went well past it on what is near, washed out at the
+  // scale of 2 of a map without HDR lighting.
+  constexpr float kReference = 100.0f;
+#else
+  constexpr float kReference = 0.0f; // by m_FarZ
+#endif
+  static const float fixedReference = envScale("OPENREMIX_PROXY_PROJECTED_REFERENCE", kReference);
   const float *q = s.orientation;
   const float norm = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
   if (!finite3(s.origin) || !(norm > 0.9f && norm < 1.1f) || !(s.farZ > 0) || !std::isfinite(s.farZ))

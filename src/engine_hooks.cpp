@@ -267,6 +267,7 @@ bool install() {
   engine_lights::install();
 #ifdef PROXY_GAME_SOURCE_ENGINE
   source_engine::installCulling(g_engineClient);
+  source_engine::installBrushDraws(g_materials, renderView);
 #endif
   engine_shadows::install();
   engine_mirrors::install();
