@@ -2,10 +2,11 @@
 
 #include "engine_materials.h"
 #include "game.h"
-#ifdef PROXY_GAME_GMOD
+#if defined(PROXY_GAME_GMOD)
 #include "gmod_build.h"
-#endif
-#ifndef PROXY_GAME_GMOD
+#elif defined(PROXY_GAME_SOURCE_ENGINE)
+#include "pe_module.h"
+#else
 #include "x86_engine.h"
 #endif
 
@@ -21,14 +22,19 @@
 #include <mutex>
 #include <unordered_map>
 
-// Built for GMod (x64) and Portal 2 (x86): projected textures in both, the
-// lightstyles and dlights in GMod only. L4D2 has its own flashlights
+// Built for GMod and the source-built engine (x64), Portal 2 and Source
+// Filmmaker (x86): projected textures in all, the lightstyles and dlights in
+// the x64 ones only. L4D2 has its own flashlights
 // (l4d2_lights) and Half-Life 2 RTX none: gmod_only_stubs there.
-#if !defined(PROXY_GAME_GMOD) && !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_SFM)
-#error "engine_lights is built for GMod, Portal 2 and Source Filmmaker only"
+#if !defined(PROXY_GAME_GMOD) && !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_SFM) && \
+    !defined(PROXY_GAME_SOURCE_ENGINE)
+#error "engine_lights is built for GMod, the source-built engine, Portal 2 and Source Filmmaker only"
+#endif
+#if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SOURCE_ENGINE)
+#define LIGHTS_X64 1 // engine_hooks.cpp's engines: lightstyles and dlights too
 #endif
 
-#ifdef PROXY_GAME_GMOD
+#ifdef LIGHTS_X64
 namespace proxy::engine {
 // engine_hooks.cpp: a marker through the render context, ordered with the
 // frame's draws when the material system queues rendering.
@@ -39,15 +45,15 @@ void marker(const char *text);
 namespace proxy::engine_lights {
 namespace {
 
-#ifdef PROXY_GAME_GMOD
+#ifdef LIGHTS_X64
 void announce(const char *text) { engine::marker(text); }
 #else
 // x86_engine.cpp's marker: the same, through the thread's render context.
 void announce(const char *text) { x86::marker(text); }
 #endif
 
-#ifdef PROXY_GAME_GMOD
-// Each interface's class and the function in each slot used are found in the
+#ifdef LIGHTS_X64
+// GMod: each interface's class and the function in each slot used are found in the
 // running build by gmod_build.cpp (by RTTI name and by how the function
 // starts); a source whose code is not as read stays off.
 //   CEngineClient (VEngineClient013): 44 LightStyleValue(int) -> float,
@@ -57,23 +63,36 @@ void announce(const char *text) { x86::marker(text); }
 //     16 UpdateFlashlightState(ShadowHandle_t, const FlashlightState_t &),
 //     23 GMOD_StartFlashLight() -> first flashlight to render (0xffff: none;
 //        what r_flashlightrender 0 returns)
+// The source-built engine has the same slots but the last (its own passes go
+// with r_flashlightrender 0, source_engine.cpp). Its code changes with every
+// build: the classes are told by their RTTI, and tools/source_engine_check.cpp
+// checks the slots by name.
 constexpr unsigned kSlotStartFlashlight = 23;
 constexpr unsigned kSlotLightStyleValue = 44, kSlotGetLevelName = 51, kSlotGetActiveDLights = 6, kSlotDestroyShadow = 1,
                    kSlotUpdateFlashlightState = 16;
 constexpr int kMaxDLights = 32;
 
-// dlight_t (public/dlight.h), 0x48 bytes on x64.
+// dlight_t (public/dlight.h): 0x48 bytes in GMod, whose `die` is a double;
+// 0x40 where it is the SDK's float.
 struct DLight {
   int32_t flags; // 1 no world illumination, 2 no model illumination
   float origin[3], radius;
   uint8_t color[3];
   int8_t exponent;
+#ifdef PROXY_GAME_GMOD
   double die;
+#else
+  float die;
+#endif
   float decay, minlight;
   int32_t key, style;
   float direction[3], innerAngle, outerAngle;
 };
+#ifdef PROXY_GAME_GMOD
 static_assert(sizeof(DLight) == 0x48 && offsetof(DLight, die) == 0x18 && offsetof(DLight, direction) == 0x30);
+#else
+static_assert(sizeof(DLight) == 0x40 && offsetof(DLight, die) == 0x18 && offsetof(DLight, direction) == 0x2c);
+#endif
 
 // FlashlightState_t: the part every build shares (the struct is 0x98 bytes
 // here, 0x88 in the SDK headers); only this much is ever copied.
@@ -190,7 +209,7 @@ x86::Module g_engineModule;
 
 uintptr_t g_engine = 0, g_engineEnd = 0;
 void *g_client = nullptr, *g_shadowMgr = nullptr;
-#ifdef PROXY_GAME_GMOD
+#ifdef LIGHTS_X64
 void *g_effects = nullptr;
 #endif
 std::atomic<bool> g_installed{false}, g_styles{false}, g_level{false}, g_dlights{false}, g_projected{false};
@@ -240,7 +259,7 @@ float envScale(const char *name, float fallback) {
 // is an unsigned short in DX. The return value is passed through untouched
 // (both are void; their error paths tail-call a message function). Portal 2:
 // thiscall (the handle in a 4-byte stack slot; the callee pops), void.
-#ifdef PROXY_GAME_GMOD
+#ifdef LIGHTS_X64
 using Passed = uintptr_t;
 #define LIGHTS_HOOK
 #else
@@ -306,7 +325,7 @@ bool hookSlot(void *object, unsigned index, void *hook, std::atomic<void *> &ori
 
 bool finite3(const float *v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); }
 
-#ifdef PROXY_GAME_GMOD
+#ifdef LIGHTS_X64
 // As the engine hands a dlight to models (WorldLightFromDynamicLight, engine
 // 0x1e52c0): colour = byte * 2^exponent / 255, quadratic falloff only,
 // 1 / (max(minlight, 1) * max(radius, 0.1)^2); a spot when m_OuterAngle > 0.
@@ -539,6 +558,51 @@ bool install() {
                   g_startFlashlightOriginal))
       g_projectedStatus = "ok (hooked; engine flashlight passes not suppressed)";
   }
+#elif defined(PROXY_GAME_SOURCE_ENGINE)
+  pe::Module module;
+  if (!module.open("engine.dll")) {
+    g_stylesStatus = g_dlightsStatus = g_projectedStatus = "engine.dll not readable";
+    return false;
+  }
+  const auto isClass = [&](void *object, const char *typeName) {
+    void **const vtable = pe::rttiVtable(module, typeName);
+    return vtable && *static_cast<void ***>(object) == vtable;
+  };
+  const auto ownSlot = [&](void *object, unsigned index) { return module.inCode(slot(object, index)); };
+  g_client = factory("VEngineClient013", nullptr);
+  if (!g_client)
+    g_stylesStatus = "no interface";
+  else if (!isClass(g_client, ".?AVCEngineClient@@"))
+    g_stylesStatus = "vtable mismatch (not CEngineClient's)";
+  else {
+    g_stylesStatus = "ok";
+    g_level = g_styles = true;
+  }
+  g_effects = factory("VEngineEffects001", nullptr);
+  if (!g_effects)
+    g_dlightsStatus = "no interface";
+  else if (!isClass(g_effects, ".?AVCVEfx@@"))
+    g_dlightsStatus = "vtable mismatch (not CVEfx's)";
+  else {
+    g_dlightsStatus = "ok";
+    g_dlights = true;
+  }
+  g_shadowMgr = factory("VEngineShadowMgr002", nullptr);
+  if (!g_shadowMgr)
+    g_projectedStatus = "no interface";
+  else if (!isClass(g_shadowMgr, ".?AVCShadowMgr@@"))
+    g_projectedStatus = "vtable mismatch (not CShadowMgr's)";
+  else if (!ownSlot(g_shadowMgr, kSlotDestroyShadow) || !ownSlot(g_shadowMgr, kSlotUpdateFlashlightState))
+    g_projectedStatus = "slot mismatch (hooked by something else)";
+  // Destroy first: an update is never recorded without its destroy.
+  else if (!hookSlot(g_shadowMgr, kSlotDestroyShadow, reinterpret_cast<void *>(&destroyShadow), g_destroyOriginal) ||
+           !hookSlot(g_shadowMgr, kSlotUpdateFlashlightState, reinterpret_cast<void *>(&updateFlashlightState),
+                     g_updateOriginal))
+    g_projectedStatus = "hook failed";
+  else {
+    g_projectedStatus = "ok (hooked)";
+    g_projected = true;
+  }
 #else // PROXY_GAME_PORTAL2, PROXY_GAME_SFM
   g_stylesStatus = g_dlightsStatus = "off (not read in this engine)";
   if (!g_engineModule.open("engine.dll")) {
@@ -592,7 +656,7 @@ void sample() {
     return;
   ++g_stats.samples;
   auto snapshot = std::make_shared<Snapshot>();
-#ifdef PROXY_GAME_GMOD
+#ifdef LIGHTS_X64
   if (g_styles) {
     using Fn = float (*)(void *, int);
     const Fn value = reinterpret_cast<Fn>(slot(g_client, kSlotLightStyleValue));
@@ -716,7 +780,7 @@ void dumpStatistics(FILE *out) {
 #else
   // Ortho and simple projections (projectsLight), counted per sample.
   fprintf(out, "   projections that are no light (orthographic, simple) %u; engine flashlight passes: off by "
-               "r_flashlightrender 0 (x86_engine cvars)\n",
+               "r_flashlightrender 0 (the engine side's cvars)\n",
           g_stats.notLights.exchange(0));
 #endif
 }

@@ -23,7 +23,8 @@
 #endif
 #ifdef PROXY_GAME_L4D2
 #include "slots_shaderapi_l4d2.h"
-#elif defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_FOF)
+#elif defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_FOF) || \
+    defined(PROXY_GAME_SOURCE_ENGINE)
 #include "slots_shaderapi_hl2rtx.h"
 #elif defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32)
 #include "slots_shaderapi_sdk2013mp.h"
@@ -108,7 +109,8 @@ uint32_t countSlots(const void *const *vtbl) {
 // ICommandLine slots, the same in GMod x64, L4D2, Half-Life 2 RTX, Portal 2
 // and Source Filmmaker x86 (L4D2's and Portal 2's engines call FindParm at vtable +0x28, Half-Life
 // 2 RTX's shader API too, and its tier0's CheckParm, slot 3): AppendParm 5
-// (after CreateCmdLine x2, GetCmdLine, CheckParm, RemoveParm), FindParm 10.
+// (after CreateCmdLine x2, GetCmdLine, CheckParm, RemoveParm), FindParm 10
+// (game::kSlotAppendParm, kSlotFindParm: one more each in the source-built engine).
 // The accessor's export is game::kCommandLineExport. (Source Filmmaker forces
 // no switch.)
 [[maybe_unused]] void appendSwitch(const char *name) {
@@ -121,18 +123,18 @@ uint32_t countSlots(const void *const *vtbl) {
   }
   void **vt = *static_cast<void ***>(commandLine);
   const auto [begin, end] = codeRangeOf(vt[0]);
-  for (int slot : {5, 10})
+  for (unsigned slot : {proxy::game::kSlotAppendParm, proxy::game::kSlotFindParm})
     if (reinterpret_cast<uintptr_t>(vt[slot]) < begin || reinterpret_cast<uintptr_t>(vt[slot]) >= end) {
       log("proxy: tier0 command line vtable not as expected; pass %s yourself", name);
       return;
     }
   using FindParmFn = int(PROXY_THISCALL *)(void *, const char *);
   using AppendParmFn = void(PROXY_THISCALL *)(void *, const char *, const char *);
-  const auto findParm = reinterpret_cast<FindParmFn>(vt[10]);
+  const auto findParm = reinterpret_cast<FindParmFn>(vt[proxy::game::kSlotFindParm]);
   if (findParm(commandLine, name)) {
     log("proxy: %s given", name);
   } else {
-    reinterpret_cast<AppendParmFn>(vt[5])(commandLine, name, nullptr);
+    reinterpret_cast<AppendParmFn>(vt[proxy::game::kSlotAppendParm])(commandLine, name, nullptr);
     log("proxy: %s appended to the command line (%s)", name,
         findParm(commandLine, name) ? "found there now" : "NOT found afterwards: pass it yourself");
   }
@@ -140,7 +142,7 @@ uint32_t countSlots(const void *const *vtbl) {
 
 void forceSwitches() {
 #if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_HL2RTX) || defined(PROXY_GAME_SDK2013MP_X64) || \
-    defined(PROXY_GAME_SDK2013MP_X32) || defined(PROXY_GAME_FOF)
+    defined(PROXY_GAME_SDK2013MP_X32) || defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SOURCE_ENGINE)
   // The proxy hooks the original's import of d3d9!Direct3DCreate9 (TF2: its
   // GetProcAddress, d3d_hooks.h). Without -nod3d9ex the shader API asks
   // d3d9.dll for Direct3DCreate9Ex instead (by name, at run time) and creates

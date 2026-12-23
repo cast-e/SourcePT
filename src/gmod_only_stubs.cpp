@@ -45,9 +45,10 @@ void install() {}
 void dumpStatistics(FILE *) {}
 } // namespace proxy::engine_mirrors
 
-// Portal 2, Entropy : Zero 2, and Fistful of Frags build engine_lights themselves.
+// Portal 2, Entropy : Zero 2, Fistful of Frags and the source-built engine build
+// engine_lights themselves.
 #if !defined(PROXY_GAME_PORTAL2) && !defined(PROXY_GAME_SDK2013SP_X32) && !defined(PROXY_GAME_SDK2013MP_X32) && \
-    !defined(PROXY_GAME_FOF) && !defined(PROXY_GAME_SFM)
+    !defined(PROXY_GAME_FOF) && !defined(PROXY_GAME_SFM) && !defined(PROXY_GAME_SOURCE_ENGINE)
 namespace proxy::engine_lights {
 bool install() { return false; }
 void sample() {}

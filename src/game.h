@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 
+#include <cstdint>
 #include <cstring>
 #include <string>
 
@@ -16,19 +17,23 @@
 // and its mods), PROXY_GAME_PORTAL2, Portal 2 (x86, Valve's
 // portal2 engine branch, L4D2's close relative), PROXY_GAME_FOF, Fistful of
 // Frags (x86), or PROXY_GAME_SFM, Source Filmmaker (x86, sfm.exe: a 2014 build
-// of the same engine branch as Portal 2). What differs between them is named
+// of the same engine branch as Portal 2), or PROXY_GAME_SOURCE_ENGINE, an
+// engine built from source (x64). What differs between them is named
 // here; the rest of the proxy reads these instead of literals.
 #if defined(PROXY_GAME_GMOD) + defined(PROXY_GAME_SDK2013MP_X64) + defined(PROXY_GAME_L4D2) + defined(PROXY_GAME_HL2RTX) + \
         defined(PROXY_GAME_SDK2013SP_X32) + defined(PROXY_GAME_SDK2013MP_X32) + defined(PROXY_GAME_PORTAL2) +      \
-        defined(PROXY_GAME_FOF) + defined(PROXY_GAME_SFM) !=                                                        \
+        defined(PROXY_GAME_FOF) + defined(PROXY_GAME_SFM) + defined(PROXY_GAME_SOURCE_ENGINE) !=                    \
     1
-#error "define one of PROXY_GAME_GMOD, PROXY_GAME_SDK2013MP_X64, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_SDK2013SP_X32, PROXY_GAME_SDK2013MP_X32, PROXY_GAME_PORTAL2, PROXY_GAME_FOF, PROXY_GAME_SFM (meson option game)"
+#error "define one of PROXY_GAME_GMOD, PROXY_GAME_SDK2013MP_X64, PROXY_GAME_L4D2, PROXY_GAME_HL2RTX, PROXY_GAME_SDK2013SP_X32, PROXY_GAME_SDK2013MP_X32, PROXY_GAME_PORTAL2, PROXY_GAME_FOF, PROXY_GAME_SFM, PROXY_GAME_SOURCE_ENGINE (meson option game)"
 #endif
 #if defined(PROXY_GAME_GMOD) && !defined(_WIN64)
 #error "the Garry's Mod proxy is a 64-bit DLL"
 #endif
 #if defined(PROXY_GAME_SDK2013MP_X64) && !defined(_WIN64)
 #error "the Source SDK 2013 Multiplayer proxy is a 64-bit DLL (hl2_win64.exe, tf_win64.exe)"
+#endif
+#if defined(PROXY_GAME_SOURCE_ENGINE) && !defined(_WIN64)
+#error "the source-built engine's proxy is a 64-bit DLL (hl2_launcher.exe)"
 #endif
 #if defined(PROXY_GAME_L4D2) && defined(_WIN64)
 #error "the Left 4 Dead 2 proxy is a 32-bit DLL"
@@ -52,9 +57,10 @@
 #error "the Source Filmmaker proxy is a 32-bit DLL"
 #endif
 
-// The Source SDK 2013 targets, whose content is the mod's the engine was
+// The Source SDK 2013 targets and the source-built engine, whose content is the mod's the engine was
 // started with (source_fs.cpp reads its gameinfo.txt).
-#if defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32) || defined(PROXY_GAME_SDK2013SP_X32)
+#if defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32) || defined(PROXY_GAME_SDK2013SP_X32) || \
+    defined(PROXY_GAME_SOURCE_ENGINE)
 #define PROXY_GAME_SDK2013 1
 #endif
 
@@ -216,6 +222,54 @@ constexpr char kSurfaceInterface[] = "VGUI_Surface030";
 constexpr unsigned kSlotSetCursorAlwaysVisible = 52;
 
 // The runtime: OpenRemix in process, as in GMod: bin/x64/openremix/remix.dll.
+constexpr wchar_t kRuntimePath[] = L"\\openremix\\remix.dll";
+constexpr char kRuntimeLabel[] = "openremix\\remix.dll";
+constexpr wchar_t kRuntimeModule[] = L"remix.dll";
+constexpr char kRuntimeName[] = "remix.dll";
+
+#elif defined(PROXY_GAME_SOURCE_ENGINE)
+
+constexpr bool kGMod = false;
+constexpr bool kBlendedStaticProps = false;
+
+// An engine built from source, x64 (hl2_launcher.exe, modules in bin): the
+// 2018 Team Fortress 2 branch with Half-Life 2's content, whose source and
+// debug symbols are at hand, for developing and checking what the other
+// targets share. Its slots below are named in its .pdb files, and
+// tools/source_engine_check.cpp compares them with a build; its fields are read
+// from its code (source_engine_layout.h), as each rebuild is another binary.
+// The content is the mod's the engine was started with (source_fs.cpp).
+constexpr char kShaderApiInterface[] = "ShaderApi030";
+constexpr char kHardwareConfigInterface[] = "MaterialSystemHardwareConfig012";
+constexpr bool kHookVBAllocTracker = false;
+constexpr bool kFixedFunction = false;
+
+// CShaderAPIDx8 (ShaderApi030): Half-Life 2 RTX's order through 253, without
+// the GetPixelFogCombo1 that Team Fortress 2 and Garry's Mod have at 99.
+constexpr unsigned kSlotSetLight = 126;
+constexpr bool kSetLightsArray = false;
+constexpr unsigned kSlotBind = 113;
+constexpr unsigned kSlotSetPIXMarker = 215;
+constexpr unsigned kSlotGetMatrix = 12;
+constexpr unsigned kSlotGetCurrentNumBones = 34;
+constexpr unsigned kSlotGetSceneFogMode = 4, kSlotGetSceneFogColor = 5, kSlotGetFogDistances = 212;
+constexpr bool kSceneFogSlots = true;
+
+// stdshader_dx9's vertex shaders: SDK 2013's constant tables. A mod's own
+// shaders are registered as "SDK_<name>".
+constexpr unsigned kRegFlexScale = 3;
+constexpr char kShaderPrefix[] = "sdk_";
+
+// CMaterialSystem (VMaterialSystem081): GetRenderContext, returned with a
+// reference; the context's SetPIXMarker.
+constexpr char kMaterialSystemInterface[] = "VMaterialSystem081";
+constexpr unsigned kSlotGetRenderContext = 100, kSlotContextSetPIXMarker = 142;
+constexpr bool kRenderContextAddRef = true;
+
+constexpr char kSurfaceInterface[] = "VGUI_Surface030";
+constexpr unsigned kSlotSetCursorAlwaysVisible = 52;
+
+// The runtime: OpenRemix in process: bin/openremix/remix.dll.
 constexpr wchar_t kRuntimePath[] = L"\\openremix\\remix.dll";
 constexpr char kRuntimeLabel[] = "openremix\\remix.dll";
 constexpr wchar_t kRuntimeModule[] = L"remix.dll";
@@ -610,6 +664,13 @@ constexpr char kCommandLineExport[] = "CommandLine";
 #else
 constexpr char kCommandLineExport[] = "CommandLine_Tier0";
 #endif
+// ICommandLine::AppendParm and FindParm: the source-built engine's has HasParm
+// before them.
+#ifdef PROXY_GAME_SOURCE_ENGINE
+constexpr unsigned kSlotAppendParm = 6, kSlotFindParm = 11;
+#else
+constexpr unsigned kSlotAppendParm = 5, kSlotFindParm = 10;
+#endif
 
 // Whether the engine may draw its flashlight passes (every lit surface again,
 // additive, the projected texture's cookie as texture 0; decals too, as
@@ -620,12 +681,14 @@ constexpr char kCommandLineExport[] = "CommandLine_Tier0";
 // fof_engine.cpp) reads the projected textures and leaves the engine's passes
 // alone, which without this lit every decal in the beam at full brightness.
 // Portal 2: never, r_flashlightrender is forced 0 (x86_engine.cpp), so none of
-// its additive draws is taken for one. L4D2, Half-Life 2 RTX, Source SDK
+// its additive draws is taken for one. The source-built engine has it forced 0
+// too (source_engine.cpp), but still draws the decals in the beam that way.
+// L4D2, Half-Life 2 RTX, Source SDK
 // 2013 Multiplayer x64 have no projected textures (engine_lights::current()
 // is null). Source Filmmaker: its lights are projected textures, read by
 // engine_lights (no cvar is forced there: the engine draws its passes).
 #if defined(PROXY_GAME_GMOD) || defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X32) || \
-    defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SFM)
+    defined(PROXY_GAME_FOF) || defined(PROXY_GAME_SFM) || defined(PROXY_GAME_SOURCE_ENGINE)
 constexpr bool kEngineFlashlightPasses = true;
 #else
 constexpr bool kEngineFlashlightPasses = false;

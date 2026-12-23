@@ -8,6 +8,9 @@
 #include "gmod_lua.h"
 #include "frame_profile.h"
 #include "light_editor.h"
+#ifdef PROXY_GAME_SOURCE_ENGINE
+#include "source_engine.h"
+#endif
 
 #include <windows.h>
 
@@ -142,6 +145,9 @@ void openremix_worldListsBegin() {
   if (profile) worldListsStarted = WorldListClock::now();
   proxy::engine::noteLevel();
   proxy::engine_lights::sample();
+#ifdef PROXY_GAME_SOURCE_ENGINE
+  proxy::source_engine::applySettings(g_engineClient);
+#endif
 #ifdef PROXY_GAME_GMOD
   proxy::gmod_lua::poll(); // the sourcept Lua table, in a state that has none
 #endif
@@ -259,6 +265,9 @@ bool install() {
   engine_patches::install();
   engine_nocull::install(g_materials, renderView);
   engine_lights::install();
+#ifdef PROXY_GAME_SOURCE_ENGINE
+  source_engine::installCulling(g_engineClient);
+#endif
   engine_shadows::install();
   engine_mirrors::install();
   done = true;

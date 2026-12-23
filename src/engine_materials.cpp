@@ -8,6 +8,9 @@
 #include "remix_output.h"
 #ifndef PROXY_GAME_GMOD
 #include "pe_module.h"
+#ifdef PROXY_GAME_SOURCE_ENGINE
+#include "source_engine_layout.h"
+#endif
 #endif
 
 #include <windows.h>
@@ -188,7 +191,12 @@ constexpr unsigned kVarGetName = 1, kVarGetString = 6, kVarIsDefined = 17, kVarG
 #endif
 constexpr unsigned kSlotInPage = 7, kSlotPage = 10;
 constexpr unsigned kSlotBind = game::kSlotBind;
-#ifdef PROXY_GAME_SDK2013MP_X64
+#ifdef PROXY_GAME_SOURCE_ENGINE
+// Read from the running build's code at install (source_engine_layout.h).
+size_t kSubRectPageOffset = 0, kSubRectNameOffset = 0;
+size_t kMaterialCount = 0, kMaterialParams = 0, kMaterialName = 0, kMaterialShader = 0;
+size_t kVarType = 0, kVarTexture = 0;
+#elif defined(PROXY_GAME_SDK2013MP_X64)
 constexpr size_t kSubRectPageOffset = 0x8, kSubRectNameOffset = 0x14;
 constexpr size_t kMaterialCount = 0x2a, kMaterialParams = 0x50, kMaterialName = 0x20, kMaterialShader = 0x18;
 constexpr size_t kVarType = 0x24, kVarTexture = 0x30;
@@ -640,7 +648,58 @@ void readPbr(Entry &e, int flags, Shading &out) {
   out.pbr = pbr::convert(in);
 }
 
-#ifndef PROXY_GAME_GMOD
+#ifdef PROXY_GAME_SOURCE_ENGINE
+// The source-built engine: the classes by their RTTI, their fields from the
+// running build's own accessors (source_engine_layout.h).
+bool installFound(const void *const *shaderApiVtable) {
+  static pe::Module materials, shaderApi;
+  if (!materials.open("materialsystem.dll")) {
+    g_status = "no materialsystem.dll";
+    return false;
+  }
+  if (!shaderApi.open("shaderapidx9_orig.dll") || !shaderApi.holds(shaderApiVtable) ||
+      !shaderApi.holds(shaderApiVtable + kSlotBind)) {
+    g_status = "no shader API module";
+    g_detail = "shaderapidx9_orig.dll";
+    return false;
+  }
+  if (!source_engine::isBind(shaderApi, shaderApiVtable[kSlotBind], kSlotBind)) {
+    g_status = "code mismatch";
+    g_detail = "IShaderAPI::Bind (run source-engine-check on this build)";
+    return false;
+  }
+  source_engine::Layout layout;
+  const char *failure = "";
+  if (!source_engine::read(materials, layout, failure)) {
+    g_status = "code mismatch (run source-engine-check on this build)";
+    g_detail = failure;
+    return false;
+  }
+  kMaterialCount = layout.materialCount;
+  kMaterialParams = layout.materialParams;
+  kMaterialName = layout.materialName;
+  kMaterialShader = layout.materialShader;
+  kVarType = layout.varType;
+  kVarTexture = layout.varTexture;
+  g_materialVtable = reinterpret_cast<uintptr_t>(layout.material);
+  g_varVtable = reinterpret_cast<uintptr_t>(layout.var);
+  g_materialName = reinterpret_cast<NameFn>(layout.material[kSlotGetName]);
+  g_shaderName = reinterpret_cast<NameFn>(layout.material[kSlotShaderName]);
+  g_varName = reinterpret_cast<NameFn>(layout.var[kVarGetName]);
+  g_varString = reinterpret_cast<NameFn>(layout.var[kVarGetString]);
+  g_varInt = reinterpret_cast<IntFn>(layout.var[kVarGetInt]);
+  g_varFloat = reinterpret_cast<FloatFn>(layout.var[kVarGetFloat]);
+  g_varVec = reinterpret_cast<VecFn>(layout.var[kVarGetVec]);
+  if (layout.subRects) {
+    kSubRectPageOffset = layout.subRectPage;
+    kSubRectNameOffset = layout.subRectName;
+    g_subRectName = reinterpret_cast<NameFn>(layout.subRect[kSlotGetName]);
+    g_subRectVtable = reinterpret_cast<uintptr_t>(layout.subRect);
+    g_subRects = true;
+  }
+  return true;
+}
+#elif !defined(PROXY_GAME_GMOD)
 // The code checked, per game (see above): the same functions, as each
 // compiler built them.
 struct Code {

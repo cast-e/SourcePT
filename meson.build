@@ -82,6 +82,15 @@ variants = {
     'sources': ['src/engine_hooks.cpp', 'src/remix_ui.cpp', 'src/gmod_only_stubs.cpp', 'src/pe_module.cpp'],
     'def': 'shaderapidx9.def',
   },
+  # An engine built from source (x64, Half-Life 2's content): the 64-bit
+  # engine side above; its material layout read from its code
+  # (src/source_engine_layout.h). Its shader API exports CreateInterface alone.
+  'source-engine': {
+    'cpu': 'x86_64', 'what': 'source-built engine', 'args': ['-DPROXY_GAME_SOURCE_ENGINE'],
+    'sources': ['src/engine_hooks.cpp', 'src/remix_ui.cpp', 'src/gmod_only_stubs.cpp', 'src/pe_module.cpp',
+                'src/source_engine_layout.cpp', 'src/source_engine.cpp', 'src/engine_lights.cpp'],
+    'def': 'shaderapidx9_portal2.def',
+  },
   # The x86 engine side (src/x86_engine.h) and L4D2's own (src/l4d2.h).
   'l4d2': {
     'cpu': 'x86', 'what': 'Left 4 Dead 2', 'args': x86_args + ['-DPROXY_GAME_L4D2'],
@@ -210,6 +219,17 @@ else
   )
   # The development fixtures below are Garry's Mod's.
   cpp_args = common_args + variants['gmod']['args']
+endif
+
+# What the proxy expects of a source-built engine, checked in its DLLs and .pdb
+# files without starting it (tools/source_engine_check.cpp).
+if game == 'source-engine'
+  executable('source-engine-check', 'tools/source_engine_check.cpp', 'src/source_engine_layout.cpp',
+    'src/pe_module.cpp',
+    cpp_args: cpp_args,
+    include_directories: include_directories('src'),
+    dependencies: cpp_compiler.find_library('dbghelp'),
+    link_args: ['-static', '-static-libgcc', '-static-libstdc++'])
 endif
 
 # The branch's BSP replay and host fixtures target the GMod x64 installation.

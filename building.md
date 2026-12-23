@@ -4,6 +4,7 @@
 | --- | --- | --- | --- | --- |
 | Garry's Mod | `gmod` | x64 | `bin/win64` | Garry's Mod |
 | Source SDK 2013 Multiplayer | `sdk2013mp-x64` | x64 | `bin/x64` | Source SDK Base 2013 Multiplayer, Team Fortress 2 |
+| Source-built engine | `source-engine` | x64 | `bin` | An x64 engine built from source (`hl2_launcher.exe`), for development |
 | Source SDK 2013 Singleplayer | `sdk2013sp-x32` | x86 | `bin` | Source SDK Base 2013 Singleplayer (`upcoming` branch), Entropy: Zero 2 |
 | Source SDK 2013 Multiplayer | `sdk2013mp-x32` | x86 | `bin` | Source SDK Base 2013 Multiplayer (32-bit) |
 | Left 4 Dead 2 | `l4d2` | x86 | `bin` | Left 4 Dead 2 |

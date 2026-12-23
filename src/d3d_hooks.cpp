@@ -52,7 +52,8 @@ constexpr bool kEz2 = false;
 // the level at a destination point (BlitTextureBits, shaderapidx9.dll of Oct
 // 2026); nothing is locked on the texture itself. The x86 build of that engine
 // (Source SDK Base 2013 Multiplayer's) has the same path.
-#if defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32)
+#if defined(PROXY_GAME_SDK2013SP_X32) || defined(PROXY_GAME_SDK2013MP_X64) || defined(PROXY_GAME_SDK2013MP_X32) || \
+    defined(PROXY_GAME_SOURCE_ENGINE)
 constexpr bool kSurfaceUploads = true;
 #else
 constexpr bool kSurfaceUploads = false;
