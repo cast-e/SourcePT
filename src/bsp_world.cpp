@@ -1304,8 +1304,9 @@ std::mutex g_propIndexLock;
 // Brush entities, shared with the thread that renders views
 // (takeBrushEntity), all under g_brushLock: the map's brush models by first
 // face (model index and face count; ready once every group has its mesh),
-// and the entities drawn, by entity and model, with the view generation
-// they were last drawn at.
+// and the entities drawn, by entity and model, with the view generations
+// they were last drawn at and where: a few, the render thread being behind
+// (brushViewReached).
 struct BrushIndex {
   struct Entry {
     int32_t model = 0, numFaces = 0;
@@ -1313,15 +1314,33 @@ struct BrushIndex {
   };
   std::unordered_map<int32_t, Entry> byFirstFace;
 };
+struct BrushPlace {
+  uint64_t generation = 0; // 0: none
+  float transform[3][4] = {};
+};
 struct BrushSeen {
   int32_t model = 0;
+  BrushPlace places[16]; // by generation, modulo
+  uint64_t generation = 0; // the last
+  // The last place of a view up to `reached`; null when there is none.
+  const BrushPlace *at(uint64_t reached) const {
+    const BrushPlace *best = nullptr;
+    for (const BrushPlace &p : places)
+      if (p.generation && p.generation <= reached && (!best || p.generation > best->generation))
+        best = &p;
+    return best;
+  }
+};
+struct BrushDrawn {
+  int32_t model = 0;
   float transform[3][4] = {};
-  uint64_t generation = 0;
 };
 std::mutex g_brushLock;
 std::unique_ptr<BrushIndex> g_brushIndex;
 std::unordered_map<uint64_t, BrushSeen> g_brushSeen;
 std::atomic<uint64_t> g_brushGeneration{0};
+std::atomic<uint64_t> g_brushReached{0}; // brushViewReached
+uint32_t g_brushAhead = 0;               // views the drawing thread was ahead at the last placement (statistics)
 // When the render thread last placed brush entities (GetTickCount64): none
 // is taken from the engine unless they are being placed.
 std::atomic<uint64_t> g_brushPlacedTick{0};
@@ -6029,7 +6048,7 @@ void placeBrushEntities(const float *eye) {
     return; // never placed: the engine keeps drawing them
   // Drawn within this many views (generations); removed after kForget.
   constexpr uint64_t kRecent = 8, kForget = 2000;
-  std::vector<std::pair<uint64_t, BrushSeen>> seen;
+  std::vector<std::pair<uint64_t, BrushDrawn>> seen;
   uint64_t generation;
   {
     std::lock_guard<std::mutex> lock(g_brushLock);
@@ -6044,14 +6063,21 @@ void placeBrushEntities(const float *eye) {
       }
       entry.ready = ready;
     }
-    generation = g_brushGeneration.load();
+    // The view the draws have come to. (Markers not arriving: the last begun.)
+    const uint64_t begun = g_brushGeneration.load(), reached = g_brushReached.load();
+    generation = reached && reached <= begun && begun - reached <= 12 ? reached : begun;
+    g_brushAhead = uint32_t(begun - generation);
     for (auto it = g_brushSeen.begin(); it != g_brushSeen.end();) {
-      if (generation - it->second.generation > kForget) {
+      if (begun - it->second.generation > kForget) {
         it = g_brushSeen.erase(it);
         continue;
       }
-      if (generation - it->second.generation <= kRecent)
-        seen.emplace_back(it->first, it->second);
+      if (const BrushPlace *place = it->second.at(generation); place && generation - place->generation <= kRecent) {
+        BrushDrawn drawn;
+        drawn.model = it->second.model;
+        std::memcpy(drawn.transform, place->transform, sizeof(drawn.transform));
+        seen.emplace_back(it->first, drawn);
+      }
       ++it;
     }
   }
@@ -6673,13 +6699,16 @@ bool takeBrushEntity(const void *entity, int firstFace, int numFaces, const floa
   }
   BrushSeen &seen = g_brushSeen[key];
   seen.model = found->second.model;
-  angleMatrix(angles, origin, seen.transform);
   seen.generation = g_brushGeneration.load(std::memory_order_relaxed);
+  BrushPlace &placed = seen.places[seen.generation % std::size(seen.places)];
+  placed.generation = seen.generation;
+  angleMatrix(angles, origin, placed.transform);
   g_brushTaken.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 
-void brushViewBegan() { g_brushGeneration.fetch_add(1, std::memory_order_relaxed); }
+uint32_t brushViewBegan() { return uint32_t(g_brushGeneration.fetch_add(1, std::memory_order_relaxed) + 1); }
+void brushViewReached(uint32_t view) { g_brushReached.store(view, std::memory_order_relaxed); }
 
 bool isStaticProp(const float *modelRows, const float eye[3], bool blended) {
   if (!g_active || g_world.props.empty())
@@ -7388,7 +7417,7 @@ void dumpStatistics(FILE *out) {
           "   BSP brush entities (OPENREMIX_PROXY_BSP_BRUSH_ENTITIES): %zu models built (%u faces, %u triangles; "
           "translucent faces left to the engine %u) | models left to the engine: 3D skybox %u, displacement or water %u, a monitor's screen %u; no opaque faces (triggers, clips, translucent) %u "
           "| entities placed %zu, shown %u (%u of them kept while the camera cannot see their place) | engine draws taken %llu | instances added %llu, moved or shown %llu, "
-          "hidden %llu, removed %llu, refused %llu\n",
+          "hidden %llu, removed %llu, refused %llu | views the engine was ahead of the draws %u\n",
           g_world.brushModels.size(), g_world.brushFaces, g_world.brushTriangles, g_world.brushTranslucentFaces,
           g_world.brushLeftSky, g_world.brushLeftOther, g_world.brushLeftScreen, g_world.brushNothing, g_world.brushInstances.size(), g_world.brushShown,
           g_world.brushKeptUnseen,
@@ -7396,7 +7425,7 @@ void dumpStatistics(FILE *out) {
           (unsigned long long)std::exchange(g_world.brushChanged, 0),
           (unsigned long long)std::exchange(g_world.brushHidden, 0),
           (unsigned long long)std::exchange(g_world.brushRemoved, 0),
-          (unsigned long long)std::exchange(g_world.brushRefused, 0));
+          (unsigned long long)std::exchange(g_world.brushRefused, 0), g_brushAhead);
   fprintf(out, "   BSP authored reflection seeds: %zu (validated playable env_cubemap positions)\n",
           g_world.reflectionSeeds.size());
   size_t captureReferences = 0, authoredMatches = 0;

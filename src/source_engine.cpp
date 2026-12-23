@@ -12,6 +12,10 @@
 #include <cstdio>
 #include <cstring>
 
+namespace proxy::engine {
+void marker(const char *text); // engine_hooks.cpp
+} // namespace proxy::engine
+
 namespace proxy::source_engine {
 namespace {
 
@@ -145,10 +149,17 @@ void drawBrushModelEx(void *self, void *entity, const uint8_t *model, const floa
   g_drawBrushModelEx(self, entity, model, origin, angles, mode);
 }
 
+// Ordered with the draws where rendering is queued (bsp::brushViewBegan).
+void announceBrushView() {
+  char text[48];
+  std::snprintf(text, sizeof(text), "openremix:brushes %u", bsp::brushViewBegan());
+  engine::marker(text);
+}
+
 void buildWorldLists(void *self, void *list, void *info, int forceViewLeaf, const void *visData, bool shadowDepth,
                      float *reflectionWaterHeight) {
   if (!shadowDepth && backBufferView())
-    bsp::brushViewBegan();
+    announceBrushView();
   g_buildWorldLists(self, list, info, forceViewLeaf, visData, shadowDepth, reflectionWaterHeight);
 }
 

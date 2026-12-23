@@ -155,8 +155,14 @@ bool isBakedBrushEntity(const float *a, const float *b, const float *c);
 // just before; the path tracer's own rays see it there.
 bool takeBrushEntity(const void *entity, int firstFace, int numFaces, const float origin[3], const float angles[3],
                      bool place = true);
-// A main view began (that thread): entities not drawn for a few views are hidden.
-void brushViewBegan();
+// A main view began (that thread): entities not drawn for a few views are
+// hidden. Returns its number, which the caller sends through the render
+// context ("openremix:brushes <number>"): with queued rendering
+// (mat_queue_mode 2) that thread is a frame ahead of the one that draws, and
+// the marker says how far the draws have come (brushViewReached, render
+// thread). Entities are placed as of there, where the frame's camera is.
+uint32_t brushViewBegan();
+void brushViewReached(uint32_t view);
 
 // A static light of the map, in the engine's LightDesc_t terms (type 1 point,
 // 2 directional, 3 spot, internal 4 surface; color in Source intensity units).

@@ -70,6 +70,10 @@
 // thread is the only one that runs that code. R_GetVisibleFogVolume, which
 // uses the same functions to find water in view, keeps the frustum, so the
 // engine's water passes are chosen as before.
+namespace proxy::engine {
+void marker(const char *text); // engine_hooks.cpp
+} // namespace proxy::engine
+
 namespace proxy::engine_nocull {
 namespace {
 
@@ -533,6 +537,13 @@ void installClient() {
 } // namespace
 } // namespace proxy::engine_nocull
 
+// Ordered with the draws where rendering is queued (proxy::bsp::brushViewBegan).
+static void announceBrushView() {
+  char text[48];
+  std::snprintf(text, sizeof(text), "openremix:brushes %u", proxy::bsp::brushViewBegan());
+  proxy::engine::marker(text);
+}
+
 // IVRenderView::BuildWorldLists(list, info, forceViewLeaf, visData,
 // bShadowDepth, reflectionWaterHeight): forwarded with every argument
 // register and eight stack arguments untouched, as engine_hooks.cpp does for
@@ -553,7 +564,7 @@ void openremix_buildWorldListsBegin(int shadowDepth) {
   const bool keep = !(shadowDepth & 0xff) && backBufferView();
   ++((shadowDepth & 0xff) ? g_stats.worldShadow : keep ? g_stats.worldKept : g_stats.worldOffTarget);
   if (keep)
-    proxy::bsp::brushViewBegan();
+    announceBrushView();
   flip(g_worldFrustum, keep);
   flipAreaFlow(keep);
 }

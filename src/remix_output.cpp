@@ -14682,6 +14682,8 @@ bool onMarker(const char *text) {
                                       : 0;
   else if (const char *v = argument("lights"))
     engine_lights::activate(uint32_t(std::strtoul(v, nullptr, 10)));
+  else if (const char *v = argument("brushes"))
+    bsp::brushViewReached(uint32_t(std::strtoul(v, nullptr, 10)));
   else if (const char *v = argument("map")) {
     loadMap(v);
   } else
