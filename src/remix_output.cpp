@@ -106,7 +106,7 @@ float g_modulationSample[4] = {}; // the last tinted draw's modulation colour (g
 
 struct Stats {
   std::atomic<uint32_t> draws{0}, accepted{0}, offTarget{0}, noPosition{0}, noData{0}, skinned{0}, badPrim{0},
-      badRange{0}, hostStencilComposites{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiLines{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
+      badRange{0}, hostStencilComposites{0}, cacheHits{0}, created{0}, transient{0}, evicted{0}, submitted{0}, frames{0}, nonFinite{0}, rejected{0}, flat{0}, uiLines{0}, uiDraws{0}, uiNoTexture{0}, depthOnly{0}, additive{0}, blended{0}, duplicate{0}, skyFrames{0}, lights{0}, playerBody{0}, textures{0}, textureSkipped{0}, ignored{0}, bspDropped{0}, bspKeptBlended{0}, bspKeptDynamic{0}, bspPropsDropped{0}, bspOverlaysDropped{0}, bspBrushEntitiesDropped{0}, skyViewDemoted{0}, flashlightPasses{0}, worldViewCameras{0}, uiStencil{0}, additiveBlack{0}, haloSources{0}, haloGroups{0}, maskGroups{0}, maskSources{0}, maskOverlays{0}, maskUi{0}, maskCuts{0}, emissiveNotItsTexture{0}, rigidModels{0}, modelBoneDraws{0}, emissiveColored{0}, contentNamed{0}, brushNamed{0}, brushUnread{0}, contentRefreshSkipped{0}, projectedCopies{0}, lightCookies{0}, lightCookieFrameMax{0}, shatteredSolid{0}, shatteredEdges{0}, shatteredTinted{0}, shatteredTextures{0}, tracedEnergy{0}, energyLit{0}, energyTriangles{0}, energyMeshes{0}, opaqueTranslucent{0}, screenDraws{0}, screenInstances{0}, screenViewsFull{0}, flashlightLitPasses{0}, cameraCulledModels{0};
   std::atomic<uint32_t> setLightKept[4] = {};
   // Unlit and self-illuminated draws (engine_materials): by kind, and why some stayed lit.
   std::atomic<uint32_t> luaLitDraws{0}; // unlit Lua meshes lit as surfaces (onDraw)
@@ -272,6 +272,10 @@ uint64_t contentHash(const Draw &d) {
     if (!streams[i])
       continue;
     const auto &st = d.streams[i];
+    // Every vertex reads the same element: the engine's all-zero buffer, bound
+    // to the flex stream that every layout has while nothing is flexed.
+    if (st.buffer && !st.stride)
+      continue;
     const int64_t begin = int64_t(st.offset) + (int64_t(d.baseVertex) + low) * st.stride;
     const int64_t bytes = (int64_t(high) - low + 1) * st.stride;
     if (!st.data || !st.stride || begin < 0 || begin + bytes > int64_t(st.size))
@@ -8819,7 +8823,25 @@ void onDraw(const Draw &d) {
 #else
   constexpr bool energyDraw = false;
 #endif
-  if ((contentCache || energyDraw) && dynamicBuffers && flex == 0 && !g_ffGenerated && particle == kNotParticle) {
+  // And a brush entity the engine draws (translucent, tinted or fading ones,
+  // those the BSP world does not place): the engine writes its indices anew
+  // every frame, over static vertices or (translucent faces) new copies of
+  // them, all in the brush's own space. A mesh a frame had no previous one,
+  // so no motion vectors, and the brush blurred as it moved. By its contents
+  // it is one mesh however it moves (another when a face turns to or from the
+  // camera: the engine leaves out what faces away). Told by its lightmapped
+  // material and its model transform; the world's own batches, which change
+  // with the view, have none. OPENREMIX_PROXY_BRUSH_MOTION=0: per frame.
+  static const bool brushMotion = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_BRUSH_MOTION", v, sizeof(v)) && v[0] == '0');
+  }();
+  const bool brushDraw = brushMotion && transientDraw && bound.known && bound.lightmapped && !bonesPerVertex && !lifted &&
+                         !d.fixedFunction && [&] {
+                           static const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+                           return std::memcmp(d.vsConstants + kRegModel * 4, identity, sizeof(identity)) != 0;
+                         }();
+  if ((contentCache || energyDraw || brushDraw) && dynamicBuffers && flex == 0 && !g_ffGenerated && particle == kNotParticle) {
     if (const uint64_t content = contentHash(d)) {
       if (dynamicModel) {
         flexContent = content;
@@ -8833,8 +8855,11 @@ void onDraw(const Draw &d) {
         hash = meshName(fnv(&named, sizeof(named), 0x636f6e74656e74ull));
         transientDraw = false;
         ++g_stats.contentNamed;
+        g_stats.brushNamed += brushDraw;
         g_stats.energyMeshes += energyDraw && !g_meshes.count(hash);
       }
+    } else {
+      g_stats.brushUnread += brushDraw;
     }
   }
   // Eyes of such a model follow its lineage too.
@@ -13803,6 +13828,8 @@ void dumpStatistics(FILE *out) {
     fprintf(out, "   dynamic-buffer draws named by their contents per frame %.1f, CPU-deformed models rewritten unchanged "
                  "(no refresh) %.1f (OPENREMIX_PROXY_CONTENT_CACHE)\n",
             g_stats.contentNamed.exchange(0) / f, g_stats.contentRefreshSkipped.exchange(0) / f);
+  fprintf(out, "   brush entities drawn by the engine, one mesh while they move (OPENREMIX_PROXY_BRUSH_MOTION), per frame: %.1f (contents not readable, a mesh a frame: %.1f)\n",
+          g_stats.brushNamed.exchange(0) / f, g_stats.brushUnread.exchange(0) / f);
   fprintf(out, "   transient: %.0f vertices %.0f indices per frame; by declaration:",
           g_transientVerts.exchange(0) / f, g_transientIndices.exchange(0) / f);
   {
