@@ -94,7 +94,9 @@ bool backBufferView() {
   return backBuffer;
 }
 
-enum BrushMode : int { kDrawAll = 0, kTranslucentOnly = 1, kOpaqueOnly = 2 }; // DrawBrushModelMode_t
+// DrawBrushModelMode_t (public/ivrenderview.h). Not GMod's numbers, whose
+// engine has the last two the other way round (engine_nocull.cpp).
+enum BrushMode : int { kDrawAll = 0, kOpaqueOnly = 1, kTranslucentOnly = 2 };
 using DrawBrushModelFn = void (*)(void *self, void *entity, const uint8_t *model, const float *origin,
                                   const float *angles, bool unused);
 using DrawBrushModelExFn = void (*)(void *self, void *entity, const uint8_t *model, const float *origin,
