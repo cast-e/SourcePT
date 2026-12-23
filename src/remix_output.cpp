@@ -13261,14 +13261,16 @@ bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4])
   // a second), which the gathered frames still show as lines, crawling down
   // the screen. (In the game they pass 70 spacings a second: more than one a
   // frame, which the eye too sees only as a slow crawl.)
-  // OPENREMIX_PROXY_TWO_TEXTURE_SCROLL=own: the game's rate.
+  // OPENREMIX_PROXY_TWO_TEXTURE_SCROLL=own: the game's rate. A camera's
+  // screen has it always: the runtime lays the second texture over its
+  // picture in the final image, which nothing gathers.
   static const bool ownRate = [] {
     char v[8] = {};
     return GetEnvironmentVariableA("OPENREMIX_PROXY_TWO_TEXTURE_SCROLL", v, sizeof(v)) && v[0] == 'o';
   }();
   static const float drift = std::clamp(envScale("OPENREMIX_PROXY_TWO_TEXTURE_DRIFT", 0.02f), 0.f, 64.f);
   float scroll[2] = {rate.scroll[0], rate.scroll[1]};
-  if (!ownRate) {
+  if (!ownRate && screenSlot(d.texture0) < 0) {
     const float with[2] = {
         rate.baseScroll[0] * out.transform[0] / rows[0] + rate.baseScroll[1] * out.transform[1] / rows[5],
         rate.baseScroll[0] * out.transform[3] / rows[0] + rate.baseScroll[1] * out.transform[4] / rows[5]};
