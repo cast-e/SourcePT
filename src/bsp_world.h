@@ -247,6 +247,11 @@ remixapi_MaterialHandle refractMaterial(const char *materialName);
 // below. (The engine keeps no such parameter on a LightmappedGeneric one, so
 // the file is read; once per name.) Render thread.
 bool waterBottomMaterial(const char *materialName);
+// The rate (texture coordinates a second) at which a material's TextureScroll
+// proxy moves the texture transform `variable` ("$texture2transform"), by its
+// VMT. False without one. (A fast one wraps between frames: not measurable
+// from the transforms the engine draws with.) Once per material. Render thread.
+bool textureScroll(const char *materialName, const char *variable, float scroll[2]);
 // Whether reflective glass is path traced (OPENREMIX_PROXY_MIRRORS, default on).
 bool mirrorsOn();
 // Whether a material (as the material system names it) is one of a static

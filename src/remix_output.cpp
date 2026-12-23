@@ -1117,7 +1117,7 @@ std::string g_screenSkippedExample[4];
 float g_screenUvRange[8] = {1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f}; // raw u, v; made u, v
 float g_screenUvRows[8] = {};
 std::string g_screenMaterial;
-std::unordered_map<uint64_t, remixapi_MaterialHandle> g_screenMaterials; // by slot and look (screenMaterial)
+std::unordered_map<uint64_t, remixapi_MaterialHandle> g_screenMaterials; // by slot, look and second texture (screenMaterial)
 constexpr uint64_t kScreenFrames = 30;
 // Views into a render-target texture that are the main view reflected in
 // water (mirroredView): not screen cameras (statistics).
@@ -1174,13 +1174,41 @@ uint64_t boundScreenLook() {
   return packed;
 }
 
+// A draw's second texture where the runtime multiplies the two itself
+// (remixapi_MaterialColorModulationEXT; twoTextureModulation and
+// screenModulation, below the render-target contents): the second texture,
+// the rows that take the mesh's coordinates to its own, and its scroll in UV a
+// second. g_drawModulation: onDraw's draw has one, which its material takes
+// (ensureEmissive, screenMaterial).
+struct DrawModulation {
+  uint64_t texture = 0;
+  float transform[6] = {1, 0, 0, 0, 1, 0};
+  float scroll[2] = {};
+};
+const DrawModulation *g_drawModulation = nullptr;
+
 // The material of a screen showing `slot`: black where the camera is not
 // traced (a reflection of the screen, no raster primary). look: boundScreenLook.
-remixapi_MaterialHandle screenMaterial(int slot, uint64_t look = 0) {
+// second: the texture over the picture (noise, scan lines), or null.
+remixapi_MaterialHandle screenMaterial(int slot, uint64_t look = 0, const DrawModulation *second = nullptr) {
+  struct {
+    uint64_t slot, look, texture;
+    float rows[8];
+  } key = {uint64_t(slot), look, 0, {}};
+  if (second) {
+    key.texture = second->texture;
+    std::copy_n(second->transform, 6, key.rows);
+    std::copy_n(second->scroll, 2, key.rows + 6);
+  }
+  uint64_t hash = XXH3_64bits(&key, sizeof(key));
   // (One that a proxy animates: a bounded number of them.)
-  if (look && g_screenMaterials.size() >= 256 && !g_screenMaterials.count(uint64_t(slot) | look << 8))
+  if ((look || second) && g_screenMaterials.size() >= 256 && !g_screenMaterials.count(hash)) {
     look = 0;
-  remixapi_MaterialHandle &handle = g_screenMaterials[uint64_t(slot) | look << 8];
+    second = nullptr;
+    key = {uint64_t(slot), 0, 0, {}};
+    hash = XXH3_64bits(&key, sizeof(key));
+  }
+  remixapi_MaterialHandle &handle = g_screenMaterials[hash];
   if (!handle) {
     remixapi_MaterialInfoViewEffectsEXT effects = {};
     effects.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_VIEW_EFFECTS_EXT;
@@ -1192,6 +1220,17 @@ remixapi_MaterialHandle screenMaterial(int slot, uint64_t look = 0) {
     screen.slot = uint32_t(slot);
     if (look)
       screen.pNext = &effects;
+    remixapi_MaterialColorModulationEXT modulation = {};
+    modulation.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_COLOR_MODULATION_EXT;
+    wchar_t path[32];
+    if (second) {
+      swprintf(path, 32, L"0x%llX", static_cast<unsigned long long>(second->texture));
+      modulation.texture = path;
+      std::copy_n(second->transform, 6, &modulation.transform[0][0]);
+      std::copy_n(second->scroll, 2, modulation.scroll);
+      modulation.pNext = screen.pNext;
+      screen.pNext = &modulation;
+    }
     remixapi_MaterialInfoOpaqueEXT opaque = {};
     opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
     opaque.pNext = &screen;
@@ -1202,7 +1241,7 @@ remixapi_MaterialHandle screenMaterial(int slot, uint64_t look = 0) {
     remixapi_MaterialInfo info = {};
     info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
     info.pNext = &opaque;
-    info.hash = (0x5c4ee7ca3e4a0000ull + uint64_t(slot)) ^ look << 16;
+    info.hash = look || second ? hash : 0x5c4ee7ca3e4a0000ull + uint64_t(slot);
     if (g_api.CreateMaterial(&info, &handle) != REMIXAPI_ERROR_CODE_SUCCESS)
       handle = nullptr;
   }
@@ -1246,18 +1285,11 @@ void refreshPartialTexture(const void *texture);
 // for the draw's (a key of g_textures, no D3D texture), or null; and the
 // transform its instance takes (scale, offset: g_drawTexcoord).
 const void *twoTextureFor(const Draw &d, float texcoord[4]);
-// The same material where the runtime multiplies the two textures itself
-// (remixapi_MaterialColorModulationEXT; twoTextureModulation, below the
-// render-target contents): the second texture, the rows that take the mesh's
-// coordinates to its own, and its scroll in UV a second. g_drawModulation:
-// onDraw's draw has one, which its material takes (ensureEmissive).
-struct DrawModulation {
-  uint64_t texture = 0;
-  float transform[6] = {1, 0, 0, 0, 1, 0};
-  float scroll[2] = {};
-};
-const DrawModulation *g_drawModulation = nullptr;
+// The same material where the runtime multiplies the two textures itself:
+// DrawModulation, and the transform its instance takes.
 bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4]);
+// MonitorScreen's $texture2 over a camera's picture (a security monitor's noise).
+bool screenModulation(const Draw &d, DrawModulation &out);
 // What an additive lit glass material shows on its glass (additiveOverlayFor,
 // below the render-target contents): the texture that stands for the draw's,
 // or null. g_overlayDraw: onDraw is drawing that layer, on this side of the
@@ -2025,7 +2057,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   const Shading &s = withPbrOptions(asBound, changed);
   if (const int slot = screenSlot(texture); slot >= 0) {
     d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
-    return screenMaterial(slot, boundScreenLook());
+    return screenMaterial(slot, boundScreenLook(), g_drawModulation);
   }
   const bool tinted = s.albedo[0] != 1 || s.albedo[1] != 1 || s.albedo[2] != 1;
   if (s.mode == Shading::Lit && !s.pbr.active && !tinted)
@@ -7754,6 +7786,19 @@ void onDraw(const Draw &d) {
       return;
     }
   }
+  if (d.texture0Target && d.mainTarget && d.texture1 && d.vsConstants && !g_drawModulation &&
+      engine_materials::bound().known && nameStarts(engine_materials::bound().shader, "monitorscreen") &&
+      screenSlot(d.texture0) >= 0) {
+    DrawModulation modulation;
+    if (screenModulation(d, modulation)) {
+      Draw first = d;
+      first.texture1 = nullptr;
+      g_drawModulation = &modulation;
+      onDraw(first);
+      g_drawModulation = nullptr;
+      return;
+    }
+  }
   // A screen camera's monitor (screenSlot): an opaque surface the runtime
   // traces the camera's view on, however the engine blends the texture.
   if (d.texture0Target && d.mainTarget && (d.blend || d.alphaTest) && screenSlot(d.texture0) >= 0) {
@@ -13249,6 +13294,39 @@ bool twoTextureModulation(const Draw &d, DrawModulation &out, float texcoord[4])
              out.scroll[0], out.scroll[1], int(rate.measured), rate.scroll[0], rate.scroll[1], rate.baseScroll[0],
              rate.baseScroll[1], texcoord[0], texcoord[1], texcoord[2], texcoord[3]);
     g_twoTextureLast = text;
+  }
+  return true;
+}
+
+// The rows are the shader's (unlittwotexture_vs20: c50, c51), the rate the
+// material's own (the runtime shows it in the final image, where nothing
+// averages it away). OPENREMIX_PROXY_SCREEN_NOISE=0: the picture alone.
+bool screenModulation(const Draw &d, DrawModulation &out) {
+  static const bool enabled = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_SCREEN_NOISE", v, sizeof(v)) && v[0] == '0') &&
+           GetProcAddress(game::runtimeModule(), "remixapi_MaterialColorModulationSupportedEXT") != nullptr;
+  }();
+  if (!enabled || !g_ready)
+    return false;
+  const float *rows = d.vsConstants + 50 * 4;
+  if (!std::all_of(rows, rows + 8, [](float x) { return std::isfinite(x) && std::abs(x) <= 1024; }) ||
+      (rows[0] == 0 && rows[1] == 0) || (rows[4] == 0 && rows[5] == 0))
+    return false;
+  {
+    std::lock_guard<std::recursive_mutex> lock(g_textureLock);
+    const auto record = g_textures.find(d.texture1);
+    if (record == g_textures.end() || !record->second || !record->second->hash)
+      return false;
+    out.texture = record->second->hash;
+  }
+  const bool scrolls = bsp::textureScroll(engine_materials::currentName(), "$texture2transform", out.scroll);
+  for (int axis = 0; axis < 2; ++axis) {
+    const float *row = rows + axis * 4;
+    out.transform[axis * 3] = row[0], out.transform[axis * 3 + 1] = row[1];
+    out.transform[axis * 3 + 2] = scrolls ? 0 : std::round((row[3] - std::floor(row[3])) * 1024) / 1024;
+    // (cos 90 degrees is not quite 0.)
+    out.scroll[axis] = std::round(std::clamp(out.scroll[axis], -1024.f, 1024.f) * 256) / 256;
   }
   return true;
 }

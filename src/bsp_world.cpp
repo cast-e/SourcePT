@@ -7139,6 +7139,38 @@ bool waterBottomMaterial(const char *materialName) {
   return bottom;
 }
 
+bool textureScroll(const char *materialName, const char *variable, float scroll[2]) {
+  if (!materialName || !*materialName)
+    return false;
+  struct Scroll {
+    bool found = false;
+    float rate[2] = {};
+  };
+  static std::unordered_map<std::string, Scroll> known;
+  const std::string name = lower(materialName);
+  const auto [it, added] = known.try_emplace(name + '\n' + variable);
+  Scroll &s = it->second;
+  KeyValues kv;
+  if (added && loadMaterial(name, kv)) {
+    const auto &proxies = kv.blocks["proxies"];
+    auto proxy = [&](const char *key) {
+      const auto value = proxies.find(key);
+      return value == proxies.end() ? std::string() : lower(value->second);
+    };
+    if (proxy("texturescroll.texturescrollvar") == variable) {
+      const float rate = float(std::atof(proxy("texturescroll.texturescrollrate").c_str()));
+      const float angle = float(std::atof(proxy("texturescroll.texturescrollangle").c_str())) * 3.14159265f / 180;
+      s.found = std::isfinite(rate) && std::isfinite(angle);
+      if (s.found) {
+        s.rate[0] = rate * std::cos(angle);
+        s.rate[1] = rate * std::sin(angle);
+      }
+    }
+  }
+  std::copy_n(s.rate, 2, scroll);
+  return s.found;
+}
+
 remixapi_MaterialHandle mirrorMaterial(const char *materialName) {
   if (!materialName || !mirrorsEnabled())
     return nullptr;
