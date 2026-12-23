@@ -346,12 +346,14 @@ bool finite3(const float *v) { return std::isfinite(v[0]) && std::isfinite(v[1])
 // shadowed all but a disc under it. Nothing within
 // OPENREMIX_PROXY_DLIGHT_CLEARANCE units of the light (24; no more than a
 // quarter of its radius) shadows it.
-bool fromDLight(const DLight &d, Light &l) {
+// `style` is the value of the light's lightstyle (light_dynamic's `style`),
+// which the engine scales the colour by for the world and models alike.
+bool fromDLight(const DLight &d, float style, Light &l) {
   if ((d.flags & 3) == 3 || !(d.radius > 0) || !std::isfinite(d.radius) || !finite3(d.origin))
     return false; // lights neither the world nor models
-  if (!(d.color[0] | d.color[1] | d.color[2]))
+  if (!(d.color[0] | d.color[1] | d.color[2]) || !(style > 0))
     return false;
-  const float scale = std::ldexp(1.0f / 255.0f, std::clamp<int>(d.exponent, -16, 16));
+  const float scale = style * std::ldexp(1.0f / 255.0f, std::clamp<int>(d.exponent, -16, 16));
   for (int i = 0; i < 3; ++i)
     l.color[i] = d.color[i] * scale;
   std::memcpy(l.position, d.origin, 12);
@@ -702,7 +704,8 @@ void sample() {
         Light l;
         // The array slot is the identity: keys are 0 for anonymous lights.
         l.hash = 0x646c696768740000ull ^ (reinterpret_cast<uintptr_t>(list[i]) * 0x9e3779b97f4a7c15ull);
-        if (fromDLight(*list[i], l))
+        const int style = list[i]->style;
+        if (fromDLight(*list[i], g_styles && style > 0 && style < 128 ? snapshot->style[style] : 1.0f, l))
           snapshot->dlights.push_back(l);
       }
     }
