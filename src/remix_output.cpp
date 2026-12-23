@@ -1117,7 +1117,7 @@ std::string g_screenSkippedExample[4];
 float g_screenUvRange[8] = {1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f}; // raw u, v; made u, v
 float g_screenUvRows[8] = {};
 std::string g_screenMaterial;
-remixapi_MaterialHandle g_screenMaterials[REMIXAPI_SCREEN_CAMERA_SLOTS_EXT] = {};
+std::unordered_map<uint64_t, remixapi_MaterialHandle> g_screenMaterials; // by slot and look (screenMaterial)
 constexpr uint64_t kScreenFrames = 30;
 // Views into a render-target texture that are the main view reflected in
 // water (mirroredView): not screen cameras (statistics).
@@ -1152,14 +1152,46 @@ int screenSlot(const void *texture) {
   return it != g_screenViews.end() && g_frame - it->second.frame <= kScreenFrames ? int(it->second.slot) : -1;
 }
 
+// What the bound material makes of the picture it shows (MonitorScreen's
+// $contrast, $saturation, then $tint), as differences from none of it, eight
+// bits each: the tint's channels, the saturation (127: grey, below 0 as a
+// signed byte: above 1) and the contrast (127: all of it). 0: none.
+uint64_t boundScreenLook() {
+  const auto &bound = engine_materials::bound();
+  if (!bound.known || _strnicmp(bound.shader, "monitorscreen", 13) != 0)
+    return 0;
+  uint64_t packed = 0;
+  float tint[3];
+  if (engine_materials::currentVector("$tint", tint))
+    for (int c = 0; c < 3; ++c)
+      if (std::isfinite(tint[c]))
+        packed |= uint64_t(std::lround((1 - std::clamp(tint[c], 0.0f, 1.0f)) * 255)) << (8 * c);
+  float value;
+  if (engine_materials::currentFloat("$saturation", value) && std::isfinite(value))
+    packed |= uint64_t(uint8_t(int8_t(std::lround((1 - std::clamp(value, 0.0f, 2.0f)) * 127)))) << 24;
+  if (engine_materials::currentFloat("$contrast", value) && std::isfinite(value))
+    packed |= uint64_t(uint8_t(int8_t(std::lround(std::clamp(value, -1.0f, 1.0f) * 127)))) << 32;
+  return packed;
+}
+
 // The material of a screen showing `slot`: black where the camera is not
-// traced (a reflection of the screen, no raster primary).
-remixapi_MaterialHandle screenMaterial(int slot) {
-  remixapi_MaterialHandle &handle = g_screenMaterials[slot];
+// traced (a reflection of the screen, no raster primary). look: boundScreenLook.
+remixapi_MaterialHandle screenMaterial(int slot, uint64_t look = 0) {
+  // (One that a proxy animates: a bounded number of them.)
+  if (look && g_screenMaterials.size() >= 256 && !g_screenMaterials.count(uint64_t(slot) | look << 8))
+    look = 0;
+  remixapi_MaterialHandle &handle = g_screenMaterials[uint64_t(slot) | look << 8];
   if (!handle) {
+    remixapi_MaterialInfoViewEffectsEXT effects = {};
+    effects.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_VIEW_EFFECTS_EXT;
+    effects.tint = {1 - float(look & 255) / 255, 1 - float(look >> 8 & 255) / 255, 1 - float(look >> 16 & 255) / 255};
+    effects.saturation = 1 - float(int8_t(look >> 24 & 255)) / 127;
+    effects.contrast = float(int8_t(look >> 32 & 255)) / 127;
     remixapi_MaterialInfoScreenCameraEXT screen = {};
     screen.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_SCREEN_CAMERA_EXT;
     screen.slot = uint32_t(slot);
+    if (look)
+      screen.pNext = &effects;
     remixapi_MaterialInfoOpaqueEXT opaque = {};
     opaque.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
     opaque.pNext = &screen;
@@ -1170,7 +1202,7 @@ remixapi_MaterialHandle screenMaterial(int slot) {
     remixapi_MaterialInfo info = {};
     info.sType = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO;
     info.pNext = &opaque;
-    info.hash = 0x5c4ee7ca3e4a0000ull + uint64_t(slot);
+    info.hash = (0x5c4ee7ca3e4a0000ull + uint64_t(slot)) ^ look << 16;
     if (g_api.CreateMaterial(&info, &handle) != REMIXAPI_ERROR_CODE_SUCCESS)
       handle = nullptr;
   }
@@ -1993,7 +2025,7 @@ remixapi_MaterialHandle materialFor(const void *texture, const engine_materials:
   const Shading &s = withPbrOptions(asBound, changed);
   if (const int slot = screenSlot(texture); slot >= 0) {
     d3d::noteSceneSample(texture); // stays a screen camera's (d3d::nativeTarget)
-    return screenMaterial(slot);
+    return screenMaterial(slot, boundScreenLook());
   }
   const bool tinted = s.albedo[0] != 1 || s.albedo[1] != 1 || s.albedo[2] != 1;
   if (s.mode == Shading::Lit && !s.pbr.active && !tinted)
