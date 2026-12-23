@@ -859,6 +859,7 @@ struct Material {
   // Water: a translucent body of this colour (linear) and measurement
   // distance (remixapi_CameraMediumEXT when the camera is in it).
   bool waterBody = false;
+  bool renderTarget = false; // shows one of the engine's targets (_rt_Camera: a func_monitor's screen)
   float waterColor[3] = {}, waterDistance = 0;
   float waterFogEnd = 0; // fades as Source's water fog over this (0: absorbs)
   uint8_t alphaRef = 179;
@@ -1271,7 +1272,7 @@ struct World {
   std::unordered_map<uint64_t, BrushInstance> brushInstances;
   uint32_t brushFaces = 0, brushTriangles = 0, brushTranslucentFaces = 0;
   // Models left to the engine: in the 3D skybox, with displacements or water.
-  uint32_t brushLeftSky = 0, brushLeftOther = 0;
+  uint32_t brushLeftSky = 0, brushLeftOther = 0, brushLeftScreen = 0;
   uint32_t brushNothing = 0; // no opaque face: triggers, clips, translucent ones
   // Since the last dump: instances added, moved or shown, hidden, removed;
   // runtime calls refused. Shown at the last frame.
@@ -2594,6 +2595,7 @@ int materialByName(const std::string &name, bool brush) {
     }
     if (kv.values.count("$basetexture")) {
       m.baseTexture = lower(kv.values["$basetexture"]);
+      m.renderTarget = m.baseTexture.rfind("_rt_", 0) == 0;
       m.candidates = textureHashes(m.baseTexture);
       if (!m.pointSample)
         m.pointSample = texturePointSample(m.baseTexture);
@@ -5006,7 +5008,11 @@ bool build(const Bsp &bsp) {
   // draw state, placed where the engine draws the entity (takeBrushEntity,
   // placeBrushEntities). Translucent faces stay the engine's (it draws them
   // whether or not the rest is taken). A model with a displacement or water,
-  // or whose entity stands in the 3D skybox, is left to the engine whole.
+  // or whose entity stands in the 3D skybox, is left to the engine whole, and
+  // so is a monitor (func_monitor: its screen shows a render target): the
+  // screen camera goes with the engine's draw of it (remix_output's
+  // screenSlot), and the same face from here, in the same place without a
+  // picture, was what the runtime's ray for the screen met: a black monitor.
   // OPENREMIX_PROXY_BSP_BRUSH_ENTITIES=0: all of them.
   static const bool brushEntities = [] {
     char v[8] = {};
@@ -5018,7 +5024,7 @@ bool build(const Bsp &bsp) {
     BrushModel brush;
     brush.firstFace = source.firstFace;
     brush.numFaces = source.numFaces;
-    bool usable = source.numFaces > 0, sky = false;
+    bool usable = source.numFaces > 0, sky = false, screen = false;
     uint32_t faceTotal = 0, triangleTotal = 0, translucent = 0;
     for (int32_t f = source.firstFace; usable && f < source.firstFace + source.numFaces && size_t(f) < faceCount; ++f) {
       const Face &face = faces[f];
@@ -5037,6 +5043,11 @@ bool build(const Bsp &bsp) {
         continue;
       if (face.dispInfo >= 0 || g_world.materials[size_t(m)].waterBody) {
         usable = false;
+        break;
+      }
+      if (g_world.materials[size_t(m)].renderTarget) {
+        usable = false;
+        screen = true;
         break;
       }
       const TexData &td = texDatas[ti.texData];
@@ -5116,7 +5127,7 @@ bool build(const Bsp &bsp) {
     }
     if (!usable || brush.groups.empty()) {
       const bool nothing = source.numFaces <= 0 || usable;
-      ++(sky ? g_world.brushLeftSky : nothing ? g_world.brushNothing : g_world.brushLeftOther);
+      ++(sky ? g_world.brushLeftSky : screen ? g_world.brushLeftScreen : nothing ? g_world.brushNothing : g_world.brushLeftOther);
       continue;
     }
     g_world.brushFaces += faceTotal;
@@ -7343,11 +7354,11 @@ void dumpStatistics(FILE *out) {
           g_world.sealedLights, g_world.unsealExamples.c_str());
   fprintf(out,
           "   BSP brush entities (OPENREMIX_PROXY_BSP_BRUSH_ENTITIES): %zu models built (%u faces, %u triangles; "
-          "translucent faces left to the engine %u) | models left to the engine: 3D skybox %u, displacement or water %u; no opaque faces (triggers, clips, translucent) %u "
+          "translucent faces left to the engine %u) | models left to the engine: 3D skybox %u, displacement or water %u, a monitor's screen %u; no opaque faces (triggers, clips, translucent) %u "
           "| entities placed %zu, shown %u (%u of them kept while the camera cannot see their place) | engine draws taken %llu | instances added %llu, moved or shown %llu, "
           "hidden %llu, removed %llu, refused %llu\n",
           g_world.brushModels.size(), g_world.brushFaces, g_world.brushTriangles, g_world.brushTranslucentFaces,
-          g_world.brushLeftSky, g_world.brushLeftOther, g_world.brushNothing, g_world.brushInstances.size(), g_world.brushShown,
+          g_world.brushLeftSky, g_world.brushLeftOther, g_world.brushLeftScreen, g_world.brushNothing, g_world.brushInstances.size(), g_world.brushShown,
           g_world.brushKeptUnseen,
           (unsigned long long)g_brushTaken.exchange(0), (unsigned long long)std::exchange(g_world.brushAdded, 0),
           (unsigned long long)std::exchange(g_world.brushChanged, 0),
