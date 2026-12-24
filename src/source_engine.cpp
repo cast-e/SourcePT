@@ -39,6 +39,10 @@ constexpr Setting kSettings[] = {
     // without the depth maps drawn from them.
     {"r_flashlightrender", 0, false},
     {"r_flashlightdepthtexture", 0, false},
+    // The path tracer shadows everything. The engine draws each entity's shadow
+    // into _rt_Shadows and lays it over the scene as a decal, and reading that
+    // texture back from D3D had the render thread wait for the GPU every frame.
+    {"r_shadows", 0, false},
 };
 
 bool cullingOff() {
