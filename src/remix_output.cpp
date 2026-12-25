@@ -6039,10 +6039,33 @@ bool particleShader(const char *shader) {
          nameStarts(shader, "particlesphere");
 }
 
+bool isGlassMaterialName(const char *material) {
+  if (!material || !*material)
+    return false;
+  std::string lower;
+  lower.reserve(std::strlen(material));
+  for (const char *p = material; *p; ++p)
+    lower.push_back(*p == '\\' ? '/' : char(std::tolower(static_cast<unsigned char>(*p))));
+  return lower.find("glass") != std::string::npos || lower.find("window") != std::string::npos;
+}
+
+bool isGlassMaterial(const char *material, const engine_materials::Bound &bound) {
+  if (bound.known) {
+    if (nameStarts(bound.shader, "shatteredglass") || nameStarts(bound.shader, "refract") ||
+        nameStarts(bound.shader, "lightmappedreflective"))
+      return true;
+    if (particleShader(bound.shader))
+      return false;
+  }
+  return isGlassMaterialName(material);
+}
+
 // `multiplies`: blended dst x src (x 2) and not a decal by any sign.
 ParticleKind particleKind(const Draw &d, const engine_materials::Bound &bound, bool skinned, bool dynamic,
                           bool multiplies) {
   if (!particlesEnabled() || skinned)
+    return kNotParticle;
+  if (isGlassMaterial(engine_materials::currentName(), bound))
     return kNotParticle;
   if (!dynamic) // particles are rebuilt every frame
     return kNotParticle;
@@ -7678,8 +7701,9 @@ void onDraw(const Draw &d) {
   // draw takes as a surface, not an additive layer (see `glass` below).
   if (d.blend && d.blendOp == D3DBLENDOP_ADD && d.dstBlend == D3DBLEND_ONE) {
     const engine_materials::Bound &b = engine_materials::bound();
-    if (b.known && b.additive && b.translucent && !b.decal &&
-        (b.lightmapped || nameStarts(b.shader, "vertexlitgeneric")) &&
+    const bool glassMat = isGlassMaterial(engine_materials::currentName(), b);
+    if (b.known && !b.decal &&
+        ((b.additive && b.translucent && (b.lightmapped || nameStarts(b.shader, "vertexlitgeneric"))) || glassMat) &&
         bsp::refractMaterial(engine_materials::currentName())) {
       Draw sheet = d;
       sheet.blend = sheet.alphaTest = false;
@@ -7702,6 +7726,15 @@ void onDraw(const Draw &d) {
         g_overlayDraw = 0;
       }
       return;
+    }
+    // Any remaining additive glass material: trace as an alpha-blended
+    // transparent surface instead of a raster-only additive particle/glow.
+    if (glassMat && !b.decal) {
+      Draw transparent = d;
+      transparent.dstBlend = D3DBLEND_INVSRCALPHA;
+      if (transparent.separateAlpha && transparent.dstBlendAlpha == D3DBLEND_ONE)
+        transparent.dstBlendAlpha = D3DBLEND_INVSRCALPHA;
+      return onDraw(transparent);
     }
   }
   if (additivePaint && d.blend && d.blendOp == D3DBLENDOP_ADD && d.srcBlend == D3DBLEND_SRCALPHA &&
@@ -7918,7 +7951,10 @@ void onDraw(const Draw &d) {
   [[maybe_unused]] bool refractSprite = false;
   if (refractShader) {
     const auto *position = findElement(d.elements, D3DDECLUSAGE_POSITION, 0);
-    refractSprite = d.indices.dynamic || (position && position->Stream < 4 && d.streams[position->Stream].dynamic);
+    // Only dynamic-vertex sprites (heat haze) are refract sprites; world/entity
+    // glass brushes have static vertices with dynamic index buffers.
+    refractSprite = !isGlassMaterialName(engine_materials::currentName()) &&
+                    position && position->Stream < 4 && d.streams[position->Stream].dynamic;
   }
   if (custom || hostpass::wants(d)) {
     float projection[16];
@@ -8322,7 +8358,7 @@ void onDraw(const Draw &d) {
     char v[8] = {};
     return GetEnvironmentVariableA("OPENREMIX_PROXY_REFRACT_SPRITES", v, sizeof(v)) && v[0] == '1';
   }();
-  if (dynamicDraw && refractShader && !keepRefractSprites) {
+  if (ps.dynamic && refractShader && !isGlassMaterialName(engine_materials::currentName()) && !keepRefractSprites) {
     ++g_stats.refractOverlaysDropped;
     return;
   }
@@ -9190,7 +9226,8 @@ void onDraw(const Draw &d) {
   const remixapi_MaterialHandle glass = !mirror && bound.known &&
                                                 (nameStarts(bound.shader, "refract") ||
                                                  (!d.blend && bound.additive &&
-                                                  (bound.lightmapped || nameStarts(bound.shader, "vertexlitgeneric"))))
+                                                  (bound.lightmapped || nameStarts(bound.shader, "vertexlitgeneric") ||
+                                                   isGlassMaterialName(engine_materials::currentName()))))
                                             ? bsp::refractMaterial(engine_materials::currentName())
                                             : nullptr;
   if (glass) {
