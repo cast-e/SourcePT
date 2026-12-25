@@ -10313,6 +10313,28 @@ void onTick() {
 }
 #endif
 
+void updateBackendForScene(bool has3d) {
+  static bool sceneDisabled = false;
+  static uint32_t framesWithout3d = 0;
+  if (has3d) {
+    framesWithout3d = 0;
+    if (sceneDisabled) {
+      g_api.SetConfigVariable("rtx.native.scene.enabled", "1");
+      g_api.SetConfigVariable("rtx.native.sky.enabled", "1");
+      sceneDisabled = false;
+      diag::stage("scene: 3D scene active, enabled scene and NUMOS sky");
+    }
+    return;
+  }
+  ++framesWithout3d;
+  if (!sceneDisabled && framesWithout3d >= 2) {
+    g_api.SetConfigVariable("rtx.native.scene.enabled", "0");
+    g_api.SetConfigVariable("rtx.native.sky.enabled", "0");
+    sceneDisabled = true;
+    diag::stage("scene: no 3D scene, disabled scene and NUMOS sky");
+  }
+}
+
 void onPresent() {
   sampleGpuPasses();
   if (!g_ready)
@@ -11858,6 +11880,7 @@ void onPresent() {
   logWindowState(presents);
   logRendererState(presents, g_instances.size());
   sendSceneFog();
+  updateBackendForScene(main != nullptr);
   hostpass::submit(g_dumpFlat);
   remixapi_ErrorCode presentResult;
   {
