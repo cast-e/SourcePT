@@ -45,16 +45,6 @@ if SERVER then
     end
   end
 
-  concommand.Add("sourcept_sky_server_status", function(ply)
-    if IsValid(ply) and not (game.SinglePlayer() or ply:IsListenServerHost()) then return end
-    print("[sourcept_sky SERVER] numosEnabled=" .. tostring(numosEnabled))
-    for i, sun in ipairs(ents.FindByClass("env_sun")) do
-      print(string.format("[sourcept_sky SERVER] env_sun[%d]: hidden=%s m_bOn=%s size=%s overlaysize=%s",
-        i, tostring(sun._sourceptHidden), tostring(sun:GetInternalVariable("m_bOn")),
-        tostring(sun:GetInternalVariable("size")), tostring(sun:GetInternalVariable("overlaysize"))))
-    end
-  end)
-
   net.Receive(kNetMsg, function(_, ply)
     if not (game.SinglePlayer() or (IsValid(ply) and ply:IsListenServerHost())) then return end
     local enabled = net.ReadBool()
