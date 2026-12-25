@@ -2147,11 +2147,31 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
   material.requiresOwned = true;
   refract::Description description;
   const auto proxies = kv.blocks.find("proxies");
-  if (preset)
+  if (preset) {
     description = *preset;
-  else if (!refract::describe(kv.values, proxies == kv.blocks.end() ? refract::Values{} : proxies->second,
-                              description, material.importFailure))
-    return;
+  } else if (!refract::describe(kv.values, proxies == kv.blocks.end() ? refract::Values{} : proxies->second,
+                                description, material.importFailure)) {
+    // Fallback for Refract glass materials (e.g. Portal 1's observation room
+    // glass with $bumptransform / $masked / $dudvmap / extra proxies) so they
+    // still resolve as a translucent glass sheet instead of vanishing.
+    const auto getVal = [&](const char *k) -> std::string {
+      const auto it = kv.values.find(k);
+      return it == kv.values.end() ? std::string() : lower(it->second);
+    };
+    description = {};
+    description.normalTexture = getVal("$normalmap");
+    if (description.normalTexture.empty())
+      description.normalTexture = getVal("$bumpmap");
+    description.tintTexture = getVal("$refracttinttexture");
+    if (const auto it = kv.values.find("$refracttint"); it != kv.values.end()) {
+      float t[3] = {1, 1, 1};
+      if (parseColor(it->second, t))
+        description.tint = {t[0], t[1], t[2]};
+    }
+    if (const auto it = kv.values.find("$nocull"); it != kv.values.end())
+      description.noCull = std::atoi(it->second.c_str()) != 0;
+    material.importFailure.clear();
+  }
   material.noCull = description.noCull;
   if (!g_world.api) {
     material.importFailure = "Refract runtime unavailable";
@@ -2179,23 +2199,32 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
   };
   refract::Resources resources;
   resources.hash = XXH3_64bits_withSeed(identity.data(), identity.size(), 0x7265667261637431ull) | 1;
-  if (!frameCount(description.normalTexture, resources.normalFrames) ||
-      !frameCount(description.animatedTexture, resources.proxyFrames) ||
-      !frameCount(description.tintTexture, resources.tintFrames))
-    return;
+  if (!frameCount(description.normalTexture, resources.normalFrames)) {
+    description.normalTexture.clear();
+    resources.normalFrames = 1;
+    material.importFailure.clear();
+  }
+  if (!frameCount(description.animatedTexture, resources.proxyFrames)) {
+    description.animatedTexture.clear();
+    resources.proxyFrames = 1;
+    material.importFailure.clear();
+  }
+  if (!frameCount(description.tintTexture, resources.tintFrames)) {
+    description.tintTexture.clear();
+    resources.tintFrames = 1;
+    material.importFailure.clear();
+  }
   if (!description.animatedTexture.empty() && resources.normalFrames != resources.proxyFrames) {
-    material.importFailure = "Refract animation frame counts are unsupported";
-    return;
+    description.animatedTexture.clear();
+    resources.proxyFrames = 1;
   }
   wchar_t normalPath[32]{}, tintPath[32]{};
   if (!description.normalTexture.empty()) {
     auto *normal = surfaceNormal(description.normalTexture, description.framesPerSecond);
-    if (!normal) {
-      material.importFailure = "Refract normal unavailable: " + g_world.surfaceNormalFailure;
-      return;
+    if (normal) {
+      swprintf(normalPath, 32, L"0x%llX", static_cast<unsigned long long>(normal->hash));
+      resources.normal = normalPath;
     }
-    swprintf(normalPath, 32, L"0x%llX", static_cast<unsigned long long>(normal->hash));
-    resources.normal = normalPath;
   }
   remixapi_TextureHandle tint = nullptr;
   AnimatedTint animatedTint; // registered once the material is made
@@ -2339,7 +2368,7 @@ void loadRefract(const KeyValues &kv, const std::string &identity, Material &mat
 // white haze over the room behind it), whatever its texture's alpha: the game
 // shows it all but clear.
 // OPENREMIX_PROXY_ADDITIVE_GLASS=0: an additive draw.
-bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
+bool additiveGlass(const std::string &materialName, const KeyValues &kv, refract::Description &glass) {
   static const bool enabled = [] {
     char v[8] = {};
     return !(GetEnvironmentVariableA("OPENREMIX_PROXY_ADDITIVE_GLASS", v, sizeof(v)) && v[0] == '0');
@@ -2350,15 +2379,21 @@ bool additiveGlass(const KeyValues &kv, refract::Description &glass) {
   };
   const auto base = kv.values.find("$basetexture");
   const bool lightmapped = kv.shader == "lightmappedgeneric";
-  if (!enabled || (kv.shader != "vertexlitgeneric" && !lightmapped) || !flag("$additive") || !flag("$translucent") ||
-      flag("$selfillum") || flag("$decal") || !kv.values.count("$envmap") || base == kv.values.end())
+  const bool namedGlass =
+      materialName.find("glass") != std::string::npos || materialName.find("window") != std::string::npos;
+  const bool validShader =
+      kv.shader == "vertexlitgeneric" || lightmapped || (namedGlass && kv.shader == "unlitgeneric");
+  if (!enabled || !validShader || !flag("$additive") || flag("$selfillum") || flag("$decal") ||
+      base == kv.values.end())
+    return false;
+  if (!namedGlass && (!flag("$translucent") || !kv.values.count("$envmap")))
     return false;
   std::vector<uint8_t> header;
   uint32_t flags = 0;
   if (!fs::read(vtfPath(lower(base->second)), header, 0, 64) || header.size() < 64 || std::memcmp(header.data(), "VTF", 4))
     return false;
   std::memcpy(&flags, header.data() + 20, sizeof(flags));
-  if (!lightmapped && (flags & 0x3000)) // one-bit or eight-bit alpha: the texture says where the glass is
+  if (!lightmapped && !namedGlass && (flags & 0x3000)) // one-bit or eight-bit alpha: the texture says where the glass is
     return false;
   float tint[3] = {1, 1, 1};
   if (const auto it = kv.values.find("$envmaptint"); it != kv.values.end()) {
@@ -2402,7 +2437,7 @@ int materialByName(const std::string &name, bool brush) {
     }
   }
   refract::Description glass;
-  const bool isGlass = loaded && !brush && additiveGlass(kv, glass);
+  const bool isGlass = loaded && !brush && additiveGlass(key, kv, glass);
   if (loaded && ((kv.shader == "refract" && !localRefract(kv)) || isGlass)) {
     loadRefract(kv, cacheKey, m, isGlass ? &glass : nullptr);
     slot = int(g_world.materials.size());

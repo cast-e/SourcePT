@@ -139,8 +139,13 @@ remixapi_ErrorCode callReleased(Encoder &e, void *out = nullptr, size_t outSize 
     const uint64_t seq = s.transport.submit(record, true);
     ReleaseSRWLockExclusive(&s.lock);
     // Not waitFor(): its wake-up belongs to the thread that holds the lock.
-    for (int spin = 0; s.transport.running() && !s.transport.answered(seq); ++spin)
-      spin < 256 ? YieldProcessor() : Sleep(1);
+    for (int spin = 0; s.transport.running() && !s.transport.answered(seq); ++spin) {
+      if (spin < 256)  {
+        YieldProcessor();
+      } else {
+        Sleep(1);
+      }
+    }
     AcquireSRWLockExclusive(&s.lock);
     const proto::Reply *reply = nullptr;
     const uint8_t *payload = nullptr;
