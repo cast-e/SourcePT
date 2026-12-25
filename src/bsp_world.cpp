@@ -4981,19 +4981,9 @@ bool build(const Bsp &bsp) {
       const uint32_t base = uint32_t(g.vertices.size());
       const size_t firstIndex = g.indices.size();
       for (size_t e = 0; e < corners.size(); ++e) {
-        // The smoothed normal, on the face's side; else the plane's.
-        const float *n = normal;
-        if (!normalStart.empty()) {
-          const uint16_t index = vertNormalIndices[normalStart[size_t(f)] + e];
-          if (index < vertNormalCount) {
-            const float *smooth = vertNormals[index].data();
-            if (dot(smooth, normal) > 0.1f && std::fabs(dot(smooth, smooth) - 1) < 0.01f) {
-              n = smooth;
-              g_world.smoothNormals += dot(smooth, normal) < 0.9999f;
-            }
-          }
-        }
-        g.vertices.push_back(vertex(corners[e].data(), n, ti, td));
+        // Use the flat face plane normal (smoothed VRAD vertex normals can bend
+        // reflections on flat brush walls).
+        g.vertices.push_back(vertex(corners[e].data(), normal, ti, td));
       }
       g_world.cull.sideFaces += face.side != 0;
       ++(winding < 0 ? g_world.cull.clockwise : winding > 0 ? g_world.cull.counterClockwise : g_world.cull.degenerate);
@@ -5123,18 +5113,8 @@ bool build(const Bsp &bsp) {
       }
       Geometry &g = group.surfaces[uint32_t(m)];
       const uint32_t base = uint32_t(g.vertices.size());
-      for (size_t e = 0; e < corners.size(); ++e) {
-        const float *n = normal;
-        if (!normalStart.empty()) {
-          const uint16_t at = vertNormalIndices[normalStart[size_t(f)] + e];
-          if (at < vertNormalCount) {
-            const float *smooth = vertNormals[at].data();
-            if (dot(smooth, normal) > 0.1f && std::fabs(dot(smooth, smooth) - 1) < 0.01f)
-              n = smooth;
-          }
-        }
-        g.vertices.push_back(vertex(corners[e].data(), n, ti, td));
-      }
+      for (size_t e = 0; e < corners.size(); ++e)
+        g.vertices.push_back(vertex(corners[e].data(), normal, ti, td));
       for (uint32_t k = 1; k + 1 < corners.size(); ++k) {
         if (winding > 0)
           g.indices.insert(g.indices.end(), {base, base + k + 1, base + k});
