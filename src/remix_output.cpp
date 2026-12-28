@@ -9613,6 +9613,24 @@ void onDraw(const Draw &d) {
       }
     }
   }
+  // A lit brush's $alpha (LightmappedGeneric, WorldVertexTransition): its
+  // shader fades the texture's alpha by it, in a register that differs between
+  // the engine's branches, so it is read from the material. Portal 2's frosted
+  // panes (glass/glasswindow_frosted, $alpha 0.5) covered twice what they do
+  // in the game. OPENREMIX_PROXY_LIGHTMAPPED_ALPHA=0: the texture's alone.
+  static const bool lightmappedAlpha = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_LIGHTMAPPED_ALPHA", v, sizeof(v)) && v[0] == '0');
+  }();
+  if (float alpha = 1; lightmappedAlpha && d.blend && d.srcBlend == D3DBLEND_SRCALPHA && !d.fixedFunction &&
+                       bound.known && bound.lightmapped && !additiveDraw && !multiply && !hasColors && !decalKind &&
+                       engine_materials::currentFloat("$alpha", alpha) && alpha < 1) {
+    ++g_stats.modulatedDraws;
+    inst.blend.tFactor = uint32_t(std::clamp(alpha, 0.0f, 1.0f) * 255.0f + 0.5f) << 24 | 0xffffffu;
+    inst.blend.textureAlphaOperation = 3;
+    inst.blend.textureAlphaArg1Source = 1;
+    inst.blend.textureAlphaArg2Source = 3;
+  }
   // A fixed-function stage that takes D3DRS_TEXTUREFACTOR (Source's $color
   // and $alpha modulation there): the texture factor, as above.
   if (g_ffDraw && g_ffDraw->textureFactor && g_ffDraw->factor != 0xffffffffu && !multiply && !hasColors && !decalKind) {
@@ -9676,7 +9694,18 @@ void onDraw(const Draw &d) {
   }();
   // (A fading infected is culled as the opaque one it was.)
   const bool culledOpaque = !d.blend || (infectedDraw && infectedFade);
-  inst.singleSided = (cullBlended && !culledOpaque && d.cullMode != D3DCULL_NONE) ||
+  // A pane is a brush with both of its faces drawn blended, and the game shows
+  // the one towards the viewer: with both, a frosted pane hid what is behind it
+  // twice (Portal 2's glass/glasswindow_frosted). The brush faces wind as the
+  // models' (above). Portal 2 only: not tried in the other games.
+#if defined(PROXY_GAME_PORTAL2)
+  const bool blendedBrush = lightmappedAlpha && d.blend && d.dstBlend == D3DBLEND_INVSRCALPHA && bound.known &&
+                            bound.lightmapped && !skinnedDraw && !multiply && !decalKind &&
+                            d.cullMode == D3DCULL_CCW;
+#else
+  const bool blendedBrush = false;
+#endif
+  inst.singleSided = blendedBrush || (cullBlended && !culledOpaque && d.cullMode != D3DCULL_NONE) ||
                      (!twoSidedModels && culledOpaque && d.cullMode == D3DCULL_CCW);
   // Opt-in (OPENREMIX_PROXY_CULL_BACKFACES_MODELS=1), not verified in game:
   // engine-drawn models hide from the camera the back faces D3D culls

@@ -1008,6 +1008,10 @@ struct OverlayGroup {
   // alpha, which blended over the wall was a black square around the lamp.
   // Rasterized over the image like the proxy's other additive draws.
   bool additive = false;
+  // On faces seen through (a stain on a window): no opaque surface is below to
+  // take the paint, and the decal hid what is behind the glass wherever it had
+  // any alpha. A blended layer before the pane, as the pane itself is.
+  bool overGlass = false;
   bool sky = false;
   bool skybox = false, noCull = false; // as Group
   uint64_t id = 0;
@@ -4003,6 +4007,29 @@ int overlayMaterial(const std::string &name, bool &modulate) {
   return slot;
 }
 
+// Whether a face's material is blended over what is behind it (its draws are
+// the engine's: materialIndex), by name.
+// OPENREMIX_PROXY_GLASS_OVERLAYS=0: no material is, overlays are all decals.
+bool seenThrough(const std::string &name, std::unordered_map<std::string, bool> &known) {
+  static const bool enabled = [] {
+    char v[8] = {};
+    return !(GetEnvironmentVariableA("OPENREMIX_PROXY_GLASS_OVERLAYS", v, sizeof(v)) && v[0] == '0');
+  }();
+  if (!enabled)
+    return false;
+  const auto [it, added] = known.emplace(lower(name), false);
+  if (!added)
+    return it->second;
+  KeyValues kv;
+  if (!loadMaterial(name, kv))
+    return false;
+  auto flag = [&](const char *k) { return std::atoi(kv.values[k].c_str()) != 0; };
+  const bool faded = kv.values.count("$alpha") && std::atof(kv.values["$alpha"].c_str()) < 1;
+  it->second = flag("$additive") || faded || (flag("$translucent") && !flag("$alphatest")) ||
+               kv.shader.rfind("refract", 0) == 0;
+  return it->second;
+}
+
 // info_overlay: the overlay's quad (in its plane's U/V basis) clipped against
 // each listed face's triangles seen along the overlay normal, then placed on
 // the triangle by its barycentric coordinates and lifted off it like the
@@ -4015,6 +4042,20 @@ template <typename InSky> void loadOverlays(const Bsp &bsp, const InSky &inSky) 
   const auto [strings, stringsLength] = bsp.lump<char>(kTexDataStringData);
   if (!overlays || bsp.lumpVersion(kOverlays) != 0)
     return;
+  const auto [mapFaces, mapFaceCount] = bsp.lump<Face>(kFaces);
+  std::unordered_map<std::string, bool> glassMaterials;
+  auto onGlass = [&](int32_t f) {
+    if (f < 0 || size_t(f) >= mapFaceCount || mapFaces[f].texInfo < 0 || size_t(mapFaces[f].texInfo) >= texInfoCount)
+      return false;
+    const int32_t data = texInfos[mapFaces[f].texInfo].texData;
+    if (data < 0 || size_t(data) >= texDataCount)
+      return false;
+    const int32_t id = texDatas[data].nameId;
+    if (id < 0 || size_t(id) >= stringTableCount || size_t(stringTable[id]) >= stringsLength)
+      return false;
+    const char *text = strings + stringTable[id];
+    return seenThrough(std::string(text, strnlen(text, stringsLength - stringTable[id])), glassMaterials);
+  };
   constexpr float kOffset = 0.1f, kCell = 2048;
   struct Point {
     float p[2], uv[2];
@@ -4050,18 +4091,23 @@ template <typename InSky> void loadOverlays(const Bsp &bsp, const InSky &inSky) 
     if (inSky(ov.origin))
       continue;
     const bool sky = false, noCull = g_world.materials[material].noCull, additive = g_world.materials[material].additive;
-    std::array<int32_t, 5> key = {int32_t(std::floor(ov.origin[0] / kCell)), int32_t(std::floor(ov.origin[1] / kCell)),
-                                  int32_t(std::floor(ov.origin[2] / kCell)), int32_t(modulate) | (additive ? 2 : 0),
-                                  int32_t(sky) | (noCull ? 4 : 0)};
-    auto &group = g_world.overlayGroups[key];
-    group.modulate = modulate;
-    group.additive = additive;
-    group.sky = sky;
-    group.noCull = noCull;
-    group.id = XXH3_64bits_withSeed(key.data(), sizeof(key), 0x6f766c79ull) | 1;
-    Geometry &g = group.surfaces[uint32_t(material)];
+    auto geometryFor = [&](bool overGlass) -> Geometry & {
+      const std::array<int32_t, 5> key = {
+          int32_t(std::floor(ov.origin[0] / kCell)), int32_t(std::floor(ov.origin[1] / kCell)),
+          int32_t(std::floor(ov.origin[2] / kCell)), int32_t(modulate) | (additive ? 2 : 0) | (overGlass ? 4 : 0),
+          int32_t(sky) | (noCull ? 4 : 0)};
+      auto &group = g_world.overlayGroups[key];
+      group.modulate = modulate;
+      group.additive = additive;
+      group.overGlass = overGlass;
+      group.sky = sky;
+      group.noCull = noCull;
+      group.id = XXH3_64bits_withSeed(key.data(), sizeof(key), 0x6f766c79ull) | 1;
+      return group.surfaces[uint32_t(material)];
+    };
     const uint32_t faceCount = ov.faceCountAndRenderOrder & 0x3fff;
     for (uint32_t fi = 0; fi < faceCount && fi < 64; ++fi) {
+      Geometry &g = geometryFor(!modulate && !additive && onGlass(ov.faces[fi]));
       for (const auto &tri : faceTriangles(bsp, ov.faces[fi])) {
         float t2[3][2];
         for (int k = 0; k < 3; ++k) {
@@ -6779,7 +6825,8 @@ void submit(MaterialLookup lookup, const float *eye) {
     identity.rasterVisible = 1;
     info.pNext = &identity;
     info.mesh = group.mesh;
-    info.categoryFlags = REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC | (group.sky ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0);
+    info.categoryFlags = (group.overGlass ? 0 : REMIXAPI_INSTANCE_CATEGORY_BIT_DECAL_STATIC) |
+                         (group.sky ? REMIXAPI_INSTANCE_CATEGORY_BIT_SKY : 0);
     info.transform.matrix[0][0] = info.transform.matrix[1][1] = info.transform.matrix[2][2] = 1;
     info.doubleSided = 1;
     // Paint is seen from its face's front only, and where its face is.
