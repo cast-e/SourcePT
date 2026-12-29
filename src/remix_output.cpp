@@ -5159,6 +5159,12 @@ bool startRemix() {
   // The game's screen-space passes (host_passes.cpp): its night vision is one.
   setDefault("rtx.native.hostPasses", "1");
 #endif
+#if defined(PROXY_GAME_PORTAL2)
+  // The player's body casts no shadow (the runtime's default is that it does):
+  // the traced portal rims (portal2_portals.cpp) are drawn as the body is, and
+  // would shadow their own glow.
+  setDefault("rtx.native.pathtrace.playerModelShadows", "0");
+#endif
   // OPENREMIX_PROXY_CONFIG="key=value;key=value": runtime settings at startup.
   char config[2048] = {};
   if (GetEnvironmentVariableA("OPENREMIX_PROXY_CONFIG", config, sizeof(config))) {
@@ -11782,7 +11788,8 @@ void onPresent() {
           // model; engine_lights.cpp), unless that is by the eye and it looks
           // the camera's way: the player's flashlight, drawn back from a
           // wall near before him.
-          if (e.forward > 0 && main) {
+          // That one the player carries: their body does not shadow it.
+          if (list == &engineLights->projected && main) {
             float plane[3], apart = 0, along = 0;
             for (int k = 0; k < 3; ++k) {
               plane[k] = e.position[k] + e.direction[k] * e.forward;
@@ -11791,7 +11798,9 @@ void onPresent() {
               apart += (plane[k] - eye) * (plane[k] - eye);
               along += e.direction[k] * main->view[k * 4 + 2];
             }
-            if (!(apart < 48 * 48 && std::abs(along) > .9f))
+            if (apart < 48 * 48 && std::abs(along) > .9f)
+              l.carried = 1;
+            else
               std::memcpy(l.position, plane, 12);
           }
           // The cookie once the runtime has its texture (until then a cone;

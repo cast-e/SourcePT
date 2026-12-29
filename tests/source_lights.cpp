@@ -18,7 +18,9 @@ remixapi_LightBakingHintEXT bakingHint = REMIXAPI_LIGHT_BAKING_DEFAULT_EXT;
 void require(bool value, const char *message) {
   if (!value) { std::fprintf(stderr, "%s\n", message); std::exit(1); }
 }
+bool ignoresPlayer = false;
 remixapi_ErrorCode REMIXAPI_CALL capture(const remixapi_LightInfo *info, remixapi_LightHandle *out) {
+  ignoresPlayer = info->ignoreFirstPersonPlayerShadow != 0;
   ++calls;
   radiance = info->radiance;
   bakingHint = REMIXAPI_LIGHT_BAKING_DEFAULT_EXT;
@@ -70,7 +72,11 @@ int main() {
   light.color[2] = 1;
   light.position[0] = 128;
   light.attenuation2 = 1;
+  light.carried = 1;
+  require(createLight(api, light, 122) && ignoresPlayer, "The player's body shadows the flashlight they carry");
+  light.carried = 0;
   require(createLight(api, light, 123), "Point conversion failed");
+  require(!ignoresPlayer, "The player's body does not shadow other lights");
   require(bakingHint == REMIXAPI_LIGHT_BAKING_DEFAULT_EXT, "Explicit point lights retain default mixed policy");
   require(sphere.position.x == 128 && sphere.radius == 2 && !sphere.shaping_hasvalue,
           "Point positions/radii retain Source units and isotropic emission");

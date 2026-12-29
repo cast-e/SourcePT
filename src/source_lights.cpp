@@ -80,6 +80,7 @@ remixapi_LightHandle createLight(remixapi_Interface &api, const SourceLight &lig
   remixapi_LightInfo info = {};
   info.sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO;
   info.hash = hash;
+  info.ignoreFirstPersonPlayerShadow = light.carried != 0;
   remixapi_LightInfoSphereEXT sphere = {};
   remixapi_LightInfoForwardCutoffEXT cutoff{REMIXAPI_STRUCT_TYPE_LIGHT_INFO_FORWARD_CUTOFF_EXT, nullptr,
                                            light.forwardCutoff};

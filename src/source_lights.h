@@ -19,7 +19,9 @@ struct SourceLight {
   // it, nothing past fadeRange. 0: by the inverse square alone.
   // shadowClearance: nothing nearer it than that shadows it (the thing that
   // carries it; LightParams' is for the lights the wrapper makes itself).
-  float holdDistance = 0, fadeRange = 0, shadowClearance = 0, unused = 0;
+  // carried: 1 for the player's flashlight, which is inside their own body: the
+  // body does not shadow it (remixapi_LightInfo::ignoreFirstPersonPlayerShadow).
+  float holdDistance = 0, fadeRange = 0, shadowClearance = 0, carried = 0;
   uint64_t cookie = 0;
 };
 static_assert(offsetof(SourceLight, cookieUp) == 76 && offsetof(SourceLight, cookie) == 112 &&
