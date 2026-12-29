@@ -5159,6 +5159,12 @@ bool startRemix() {
   // The game's screen-space passes (host_passes.cpp): its night vision is one.
   setDefault("rtx.native.hostPasses", "1");
 #endif
+#if defined(PROXY_GAME_PORTAL2)
+  // The player's body casts no shadow (the runtime's default is that it does):
+  // the traced portal rims (portal2_portals.cpp) are drawn as the body is, and
+  // would shadow their own glow.
+  setDefault("rtx.native.pathtrace.playerModelShadows", "0");
+#endif
   // OPENREMIX_PROXY_CONFIG="key=value;key=value": runtime settings at startup.
   char config[2048] = {};
   if (GetEnvironmentVariableA("OPENREMIX_PROXY_CONFIG", config, sizeof(config))) {
