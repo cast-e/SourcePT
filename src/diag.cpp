@@ -1,7 +1,7 @@
 #include "diag.h"
 #include "d3d_hooks.h"
+#include "dump_memory.h"
 
-#include <dbghelp.h>
 #include <psapi.h>
 
 #include <atomic>
@@ -33,8 +33,6 @@ std::atomic<bool> g_reporting{false}, g_dumped{false};
 LPTOP_LEVEL_EXCEPTION_FILTER g_previousFilter = nullptr;
 PVOID g_vectoredHandler = nullptr;
 
-using MiniDumpWriteDumpFn = BOOL(WINAPI *)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
-                                           PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
 MiniDumpWriteDumpFn g_writeDump = nullptr;
 
 // Win32 writes, a line at a time: what was written survives the process.
@@ -203,10 +201,7 @@ void dump(EXCEPTION_POINTERS *info) {
   const HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (file == INVALID_HANDLE_VALUE)
     return;
-  MINIDUMP_EXCEPTION_INFORMATION exception = {GetCurrentThreadId(), info, FALSE};
-  const BOOL ok = g_writeDump(GetCurrentProcess(), GetCurrentProcessId(), file,
-                              MINIDUMP_TYPE(MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules),
-                              &exception, nullptr, nullptr);
+  const bool ok = writeCrashDump(g_writeDump, file, info);
   CloseHandle(file);
   line("  minidump: shaderapi_proxy_crash.dmp %s", ok ? "written" : "FAILED");
 }

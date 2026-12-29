@@ -40,7 +40,7 @@ common_sources = [
   'src/dxvk_hash.cpp', 'src/texture_categories.cpp', 'src/source_fs.cpp', 'src/bsp_world.cpp',
   'src/refract_material.cpp', 'src/refract_native.cpp', 'src/cubemap_overrides.cpp',
   'src/engine_materials.cpp', 'src/material_shading.cpp', 'src/pbr_rules.cpp',
-  'src/vertex_program.cpp', 'src/particles.cpp', 'src/diag.cpp', 'src/lzma_source.cpp',
+  'src/vertex_program.cpp', 'src/particles.cpp', 'src/diag.cpp', 'src/dump_memory.cpp', 'src/lzma_source.cpp',
   'src/host_passes.cpp', 'src/vb_origins.cpp', 'src/bake_sky.cpp', 'src/bake_sky_cache.cpp',
   'src/source_lights.cpp', 'src/styled_lights.cpp', 'src/frame_profile.cpp', 'src/light_editor.cpp',
   'src/shader_tables.cpp', 'src/fixed_function.cpp', 'src/api_lights.cpp',
@@ -337,6 +337,12 @@ diagnostic_workers_test = executable('diagnostic-workers-test', 'tests/diagnosti
   link_args: ['-static', '-static-libgcc', '-static-libstdc++'])
 test('Diagnostic workers stop before shutdown and retain hook code across host release',
   diagnostic_workers_test, args: [diagnostic_module.full_path()], depends: diagnostic_module, timeout: 15)
+
+crash_dump_test = executable('crash-dump-test', 'tests/crash_dump.cpp', 'src/diag.cpp', 'src/dump_memory.cpp',
+  include_directories: include_directories('src'),
+  dependencies: meson.get_compiler('cpp').find_library('dbghelp'),
+  link_args: ['-static', '-static-libgcc', '-static-libstdc++'])
+test('Crash dumps hold the heap behind the registers and stack', crash_dump_test, timeout: 60)
 
 bake_sky_test = executable('bake-sky-test', 'tests/bake_sky.cpp', 'src/bake_sky.cpp', 'src/bake_sky_cache.cpp',
   include_directories: include_directories('src', remix_inc, 'deps/xxhash'),
