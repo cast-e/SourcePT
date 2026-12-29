@@ -10696,6 +10696,9 @@ void onTick() {
 }
 #endif
 
+// The scene is off while nothing 3D is drawn (the main menu). It takes the
+// NUMOS sky with it: rtx.native.sky.enabled is the user's, saved in their
+// profile, and is never set here.
 void updateBackendForScene(bool has3d) {
   static bool sceneDisabled = false;
   static uint32_t framesWithout3d = 0;
@@ -10703,18 +10706,16 @@ void updateBackendForScene(bool has3d) {
     framesWithout3d = 0;
     if (sceneDisabled) {
       g_api.SetConfigVariable("rtx.native.scene.enabled", "1");
-      g_api.SetConfigVariable("rtx.native.sky.enabled", "1");
       sceneDisabled = false;
-      diag::stage("scene: 3D scene active, enabled scene and NUMOS sky");
+      diag::stage("scene: 3D scene active, enabled scene");
     }
     return;
   }
   ++framesWithout3d;
   if (!sceneDisabled && framesWithout3d >= 2) {
     g_api.SetConfigVariable("rtx.native.scene.enabled", "0");
-    g_api.SetConfigVariable("rtx.native.sky.enabled", "0");
     sceneDisabled = true;
-    diag::stage("scene: no 3D scene, disabled scene and NUMOS sky");
+    diag::stage("scene: no 3D scene, disabled scene");
   }
 }
 
