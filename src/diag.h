@@ -5,7 +5,8 @@
 // what a user sends when the game does not start. It holds the system, the
 // stages of start-up as they are reached (stage()), and for each fatal
 // exception its code, address, registers, a stack trace as module+offset and
-// the loaded modules; `shaderapi_proxy_crash.dmp` is a minidump of the first.
+// the loaded modules; `shaderapi_proxy_crash.dmp` is a minidump of the first,
+// with the heap its registers and stack lead to (dump_memory.h).
 namespace proxy::diag {
 
 // DllMain: opens the log and installs the exception handlers.
