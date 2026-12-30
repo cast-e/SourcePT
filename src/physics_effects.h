@@ -73,9 +73,10 @@ struct SpriteSource {
 // vertices' space to world (null: world already). gain: what the stored
 // colours were divided by. fire: the density is the colour's brightness
 // (times alpha with useAlpha), else the alpha alone. Sprites with no density
-// are left out.
+// are left out, but with `unseen` (one just born has yet to fade in).
 std::vector<SpriteSource> spriteSources(const particles::Vertex *vertices, uint32_t count,
-                                        const float (*toWorld)[4], float gain, bool fire, bool useAlpha);
+                                        const float (*toWorld)[4], float gain, bool fire, bool useAlpha,
+                                        bool unseen = false);
 
 // effects/splashwake* (or OPENREMIX_PROXY_WATER_SPLASHES's): the ring the
 // engine draws on the water where something strikes it. Not the drops', which
@@ -352,6 +353,17 @@ private:
 // simulation has had warmupSeconds at full strength (longer at less), and every
 // fire keeps the engine's light as long.
 //
+// A thrown fire may go farther in a frame than its sprites are apart: where it
+// is looked for goes ahead with it, and sprites that appear within a frame's
+// flight of one the runtime shows are that one's. Those it leaves on the way
+// may be fires for themselves, the runtime's from the start: the engine's
+// sprites do not come back while it flies.
+//
+// The engine leaves a flying prop's flames in the air where they were born.
+// Burning them all spread the fire thinly along the way, with none at the
+// prop: while a fire flies only its newest sprites are its base, which are
+// where the prop is, and the simulation makes the trail.
+//
 // Out of the camera's view the engine draws no sprites, so a fire there is
 // kept as it was last seen (its light still reaches what is in view), for
 // holdSeconds.
@@ -374,7 +386,12 @@ struct FireSettings {
   // flames are then this far ahead of its sprites: the simulation's picture
   // is as much older than the frame.
   float slowest = 40;         // units/s
+  float fastest = 4000;       // units/s: the physics engine's limit
+  float flying = 500;         // units/s: from here on the newest sprites alone are its base
+  uint32_t flyingFlames = 6;  // of so many flames, larger and full strength (the runtime
+  float flyingRadius = 9;     // fills the way between two frames for each)
   float leadSeconds = .2f;
+  float farthestLead = 400; // units, of a flying one
   // The engine fades a new fire's sprites in: at their strength it would
   // hardly catch. For its first kindleSeconds its strongest flame has at
   // least this, the others in proportion.
@@ -403,6 +420,8 @@ public:
   bool noteFlames(const std::vector<SpriteSource> &sprites);
   // Whether smoke drawn at `position` is that of a fire the runtime shows.
   bool ownsSmoke(const float position[3]) const;
+  // Likewise of a draw's puffs: most of them. (A thrown fire's are far apart.)
+  bool ownsSmoke(const std::vector<SpriteSource> &puffs) const;
   // Whether a dlight at `position` lights a fire the runtime shows (warm, at the fire).
   bool ownsLight(const float position[3], const float color[3]) const;
   // Each Present, after the frame's draws: this frame's sources.
@@ -430,9 +449,25 @@ private:
     bool taken = false, shown = false, held = false;
     bool warm = false; // its simulation burns
     bool young = false; // it began in view
+    // Where its sprites were lately (oldest first), which tells the newest.
+    struct Past {
+      double age = 0;
+      std::vector<std::array<float, 3>> at;
+      float low[3] = {}, high[3] = {};
+    };
+    std::vector<Past> past;
+    bool flying = false, headKnown = false;
+    float head[3] = {}, headVelocity[3] = {}; // the middle of the newest
+    double slow = 0, landed = 1e9;            // seconds: no longer fast; since it flew
     float centre(int axis) const { return (low[axis] + high[axis]) * .5f; }
   };
+  bool smokeOf(const float position[3]) const; // (m_mutex held)
   float beside(const Fire &fire, const float position[3]) const; // distance to its bounds
+  // The same, to where it may be a frame later: its bounds, on along its way.
+  float ahead(const Fire &fire, const float position[3]) const;
+  void fly(Fire &fire, const std::vector<SpriteSource> &sprites, double seconds) const;
+  // How far a fire may have gone in a frame.
+  float flight(double seconds) const;
   FireSettings m_settings;
   mutable std::mutex m_mutex;
   std::vector<SpriteSource> m_sprites; // this frame's
@@ -445,6 +480,7 @@ private:
   };
   std::vector<Passed> m_trail; // where those shown were lately
   float m_eye[3] = {};      // the last frame's
+  double m_seconds = 0;     // likewise
   uint64_t m_nextGroup = 1;
 };
 

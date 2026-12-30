@@ -7101,23 +7101,16 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
         if (flames) {
           const bool usesAlpha = !d.blend || d.srcBlend == D3DBLEND_SRCALPHA || premultiplied;
           auto sprites = physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), true,
-                                                        usesAlpha);
+                                                        usesAlpha, true);
           const bool body = physics_effects::bodyFlameMaterial(name);
           for (auto &sprite : sprites)
             sprite.body = body;
           owned = g_fires.noteFlames(sprites);
         } else {
-          float centre[3], world[3];
-          for (int k = 0; k < 3; ++k)
-            centre[k] = (result.low[k] + result.high[k]) * .5f;
-          for (int r = 0; r < 3; ++r)
-            world[r] = cameraToWorld ? cameraToWorld[r][0] * centre[0] + cameraToWorld[r][1] * centre[1] +
-                                           cameraToWorld[r][2] * centre[2] + cameraToWorld[r][3]
-                                     : centre[r];
-          float extent = 0;
-          for (int k = 0; k < 3; ++k)
-            extent = std::max(extent, (result.high[k] - result.low[k]) * .5f);
-          owned = extent < 1.5f * physics_effects::kFogRadius && g_fires.ownsSmoke(world);
+          // (Each puff's own place and size: those of a thrown fire are strung
+          // out along its way, wide as the street's fog.)
+          owned = g_fires.ownsSmoke(
+              physics_effects::spriteSources(expanded.data(), count, cameraToWorld, float(result.gain), false, true));
         }
         if (owned) {
           outcome = kParticleReplaced;
