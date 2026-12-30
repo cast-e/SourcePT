@@ -445,6 +445,51 @@ int main() {
     }
   }
   {
+    // The emitter tool's smoke: two thousand sprites that rise and widen. What
+    // they are merged to stays much the same from frame to frame, or its
+    // smoke starts over each time; and reaches all of them, or it is balls.
+    bool failed = false;
+    for (const float width : {5.f, 6.f, 7.f, 8.f, 10.f, 12.f}) {
+      SteamTracker steam;
+      struct Puff { double born; float x, y, speed; };
+      std::vector<Puff> puffs;
+      uint32_t seed = 1, before = 0, jumps = 0, bare = 0, all = 0;
+      const auto random = [&] { return float((seed = seed * 1664525 + 1013904223) >> 8) / float(1 << 24); };
+      size_t made = 0;
+      for (double time = 0; time < 30; time += 1 / 30.) {
+        for (; made < time * 220; ++made)
+          puffs.push_back({time, random() * 2 - 1, random() * 2 - 1, 35 + random() * 15});
+        puffs.erase(std::remove_if(puffs.begin(), puffs.end(), [&](const Puff &p) { return time - p.born > 10; }), puffs.end());
+        std::vector<SpriteSource> sprites;
+        for (const auto &p : puffs) {
+          const float age = float(time - p.born);
+          sprites.push_back({{p.x * age * width, p.y * age * width, age * p.speed}, 10 + age * 12, .3f * (1 - age / 10), false, .3f});
+        }
+        steam.note(sprites);
+        const auto sources = steam.update(1 / 30., Camera{});
+        require(sources.size() <= SteamSettings().maxSources * 3 / 2, "A cloud was more sources than it may");
+        if (time > 12) {
+          const uint32_t now = uint32_t(sources.size());
+          jumps += before && (now > before * 1.4f || before > now * 1.4f);
+          before = now;
+          for (const auto &p : sprites) {
+            ++all;
+            bare += std::none_of(sources.begin(), sources.end(), [&](const SteamSource &s) {
+              float d = 0;
+              for (int a = 0; a < 3; ++a)
+                d += (s.position[a] - p.position[a]) * (s.position[a] - p.position[a]);
+              return std::sqrt(d) < s.radius * .39f; // (the runtime's spriteScale)
+            });
+          }
+        }
+      }
+      if (jumps || bare * 12 > all)
+        std::fprintf(stderr, "a column of smoke %.0f wide: merged anew %u times, %.0f%% of it bare\n", width * 20, jumps, 100. * bare / all);
+      failed |= jumps || bare * 12 > all;
+    }
+    require(!failed, "A column of smoke was merged anew, or balls");
+  }
+  {
     // func_smokevolume's fog, and fog of small sprites over a wide street.
     require(fogSprites({{{0, 0, 0}, 420, .1f}}) && !fogSprites({{{0, 0, 0}, 150, .1f}}), "Fog was told wrongly");
     SteamTracker t;
@@ -648,7 +693,7 @@ int main() {
       for (const auto &o : out)
         require(o.shade == 1 && o.radius >= 10 && (o.group != 0) == (i * .02 >= .8 - 1e-6), "A source of steam was wrong");
     }
-    require(replaced && sources > 4 && sources <= 40, "Steam was not taken over");
+    require(replaced && sources > 4 && sources <= SteamSettings().maxSources * 3 / 2, "Steam was not taken over");
     for (int i = 0; i < 30; ++i)
       sources = t.update(.02, camera).size();
     require(sources == 0 && t.status().empty(), "Steam outlived its sprites");

@@ -506,7 +506,7 @@ struct SteamSettings {
   float smallest = 8;      // units: a cloud with no larger sprite stays sprites (the cells are coarser)
   float farthest = 1500;   // units from the camera; one taken over stays to 1.25 times this
   float widest = 500;      // units: a cloud wider than this both ways is fog, of small sprites
-  uint32_t maxClouds = 6, maxSources = 40; // at once, and of each
+  uint32_t maxClouds = 6, maxSources = 110; // at once, and of each (half as many again before it is merged further)
   double warmupSeconds = .25, graceSeconds = .4, holdSeconds = 20;
   double settledSeconds = .8; // from when it has a group (the runtime then looks up the scene around it)
 };
@@ -562,6 +562,7 @@ private:
     uint64_t group = 0;
     float low[3] = {}, high[3] = {}, largest = 0, shade = 1;
     std::vector<SteamSource> sources;
+    float cell = 0; // units: its sprites are merged on a grid this wide
     uint32_t sprites = 0;
     double unseen = 0, age = 0, fed = 0;
     bool fog = false;
