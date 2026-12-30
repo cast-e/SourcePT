@@ -67,6 +67,8 @@ struct ImGuiApi {
   int (*beginPanel)(const char *, int) = nullptr;
   void (*endPanel)() = nullptr;
   int (*optionCheckbox)(const char *, int *) = nullptr;
+  int (*optionSliderFloat)(const char *, float *, float, float, const char *) = nullptr;
+  int (*optionColorEdit3)(const char *, float *) = nullptr;
 
   bool load(HMODULE runtime) {
     bool ok = true;
@@ -109,6 +111,13 @@ struct ImGuiApi {
     get(beginPanel, "remixapi_imgui_BeginPanel");
     get(endPanel, "remixapi_imgui_EndPanel");
     get(optionCheckbox, "remixapi_imgui_OptionCheckbox");
+    get(optionSliderFloat, "remixapi_imgui_OptionSliderFloat");
+    get(optionColorEdit3, "remixapi_imgui_OptionColorEdit3");
+    // (An older runtime's plain ones.)
+    if (!optionSliderFloat)
+      optionSliderFloat = sliderFloat;
+    if (!optionColorEdit3)
+      optionColorEdit3 = colorEdit3;
     if (!beginPanel || !endPanel)
       beginPanel = nullptr, endPanel = nullptr;
     return required;
@@ -200,6 +209,73 @@ std::atomic<bool> g_particleLights{false}; // off until the tab turns them on
 std::atomic<bool> g_toPbr{true}, g_roughnessOverride{false}, g_metallicOverride{false};
 std::atomic<int> g_roughness{50}, g_metallic{0};
 std::atomic<uint32_t> g_pbrRevision{0};
+// FreeFlow (fire, smoke and steam, water, blood): switches (0, 1) and amounts
+// (in hundredths), by the name they are saved with and the runtime's setting
+// they are, if any. A switch without one is the wrapper's: what is off is not
+// handed over, and the effects of mods stay.
+struct EffectOption {
+  const char *name, *key, *label, *tip;
+  float standard, most; // most 0: a switch
+  int part;             // the switch it hangs on
+  float least;
+  std::atomic<int> value;
+  bool told = false;
+  EffectOption(const char *name, const char *key, const char *label, const char *tip, float standard, float most, int part = 0,
+               float least = 0)
+      : name(name), key(key), label(label), tip(tip), standard(standard), most(most), part(part), least(least), value(initial()) {}
+  int initial() const { return int(std::lround(standard * (most > 0 ? 100 : 1))); }
+  int clamped(int v) const { return most > 0 ? std::clamp(v, int(least * 100), int(most * 100)) : v != 0; }
+};
+enum { kSimulate, kExplosions, kFires, kSteam, kWaterSteam, kPush, kCollide, kSmokeThickness, kSmokeRed, kSmokeGreen,
+       kSmokeBlue, kSteamThickness, kFireHeat, kFireBrightness, kFireLight,
+       kWater, kWaveStrength, kWaveDamping, kFoam, kSpray, kSurf, kSurfTerrain, kWade,
+       kBlood, kBloodAmount, kBloodDry, kBloodRun, kBloodFly, kEffectOptions };
+#define FLOW_KEY(name) "rtx.native.physics.flow." name
+#define TRACE_KEY(name) "rtx.native.pathtrace." name
+EffectOption g_effects[kEffectOptions] = {
+    {"flow", nullptr, "Enable FreeFlow",
+     "The game's fire, smoke, steam, water and blood, simulated. Off: the game's own.\n"
+     "Effects that mods place stay. OpenRemix's own FreeFlow switch turns off everything.", 0, 0},
+    {"flow_explosions", nullptr, "Explosions", "Off: the game's own sprites.", 1, 0},
+    {"flow_fires", nullptr, "Fires", "Burning props and characters, campfires, vFire. Off: the game's own sprites.", 1, 0},
+    {"flow_steam", nullptr, "Steam and light smoke", "Pipes, chimneys, smoke grenades, dust. Off: the game's own sprites.", 1, 0},
+    {"flow_water_steam", FLOW_KEY("waterSteam"), "Water throws steam",
+     "Blasts under water throw up a plume, and fire that meets water goes out in steam.", 1, 0},
+    {"flow_push", FLOW_KEY("push"), "Things push smoke",
+     "Props, people, the player, explosions and shots move smoke and fire; 0: nothing does.", 1, 4},
+    {"flow_collide", FLOW_KEY("collision"), "Smoke meets walls", "Keep the smoke out of the walls, floors and props near it.", 1, 0},
+    {"flow_smoke_thickness", FLOW_KEY("smokeDensity"), "Smoke thickness", "Of explosions and fires.", 3.5f, 10},
+    {"flow_smoke_red", FLOW_KEY("smokeColor.r"), nullptr, nullptr, .06f, 1},
+    {"flow_smoke_green", FLOW_KEY("smokeColor.g"), nullptr, nullptr, .06f, 1},
+    {"flow_smoke_blue", FLOW_KEY("smokeColor.b"), nullptr, nullptr, .06f, 1},
+    {"flow_steam_thickness", FLOW_KEY("vapour.density"), "Steam thickness", nullptr, 3, 10},
+    {"flow_fire_heat", FLOW_KEY("fire.glow"), "Flame heat", "How hot flames look: dim red to bright yellow.", 1.15f, 2},
+    {"flow_fire_brightness", FLOW_KEY("emissionScale"), "Fire brightness", nullptr, 40, 200},
+    {"flow_fire_light", FLOW_KEY("lightScale"), "Light on the scene",
+     "How much a fire or a blast lights what is around it.", 1, 4},
+    {"water", TRACE_KEY("waterWaves"), "Water waves",
+     "Waves on the water near the camera, from what moves in it, bullets and explosions.\n"
+     "Seen in its reflections, refraction and caustics.", 1, 0},
+    {"water_strength", TRACE_KEY("waterWaveStrength"), "Wave strength", "How strongly things disturb the water.", 1, 4, kWater},
+    {"water_damping", TRACE_KEY("waterWaveDamping"), "Wave damping", "How soon the water calms.", .3f, 3, kWater},
+    {"water_foam", TRACE_KEY("waterFoam"), "Foam", nullptr, 1, 2, kWater},
+    {"water_spray", TRACE_KEY("waterSpray"), "Spray", nullptr, 1, 2, kWater},
+    {"water_beaches", TRACE_KEY("waterShore"), "Waves on beaches",
+     "How high the waves are that break where terrain (displacements) rises gently out of wide water;\n"
+     "0: none. Pools and other brushwork have none.", 1, 3, kWater},
+    {"water_terrain", TRACE_KEY("waterShoreTerrain"), nullptr, nullptr, 1, 0, kWater}, // (not in the tab)
+    {"water_player", TRACE_KEY("waterWavePlayer"), "The player makes waves",
+     "The camera stands for the player: flying low over the water makes waves too.", 1, 0, kWater},
+    {"blood", nullptr, "Blood splatter",
+     "Blood flies from hits, splatters over walls and floors, runs and dries. Off: the game's own decals.", 1, 0},
+    {"blood_amount", TRACE_KEY("bloodAmount"), "Blood amount", nullptr, 1, 4, kBlood},
+    {"blood_dry", TRACE_KEY("bloodDrySeconds"), "Blood dries in (s)", nullptr, 45, 300, kBlood, 1},
+    {"blood_run", TRACE_KEY("bloodRun"), "Blood runs", "Down walls, into pools at their foot.", 1, 0, kBlood},
+    {"blood_fly", TRACE_KEY("bloodFly"), "Drops fly", "Drops are seen to fly from the wound.", 1, 0, kBlood},
+};
+#undef FLOW_KEY
+#undef TRACE_KEY
+std::atomic<bool> g_effectsAvailable{false};
 std::once_flag g_optionsRead;
 bool g_particleLightsForcedOff = false;
 std::filesystem::path optionsFile() { return lightsDirectory().parent_path() / L"options.txt"; }
@@ -227,6 +303,10 @@ void readOptions() {
         g_roughness = std::clamp(value, 0, 100);
       else if (std::strcmp(name, "metallic") == 0)
         g_metallic = std::clamp(value, 0, 100);
+      else
+        for (auto &option : g_effects)
+          if (std::strcmp(name, option.name) == 0)
+            option.value = option.clamped(value);
     std::fclose(f);
   });
 }
@@ -242,6 +322,8 @@ bool saveOptions() {
                "metallic_override %d\nmetallic %d\n",
                g_particleLights.load() ? 1 : 0, g_toPbr.load() ? 1 : 0, g_roughnessOverride.load() ? 1 : 0,
                g_roughness.load(), g_metallicOverride.load() ? 1 : 0, g_metallic.load());
+  for (const auto &option : g_effects)
+    std::fprintf(f, "%s %d\n", option.name, option.value.load());
   std::fclose(f);
   return true;
 }
@@ -298,7 +380,7 @@ void drawMaterialOptions() {
       if (!on)
         continue;
       float value = o.value.load() / 100.0f;
-      if (g_ui.sliderFloat(o.slider, &value, 0, 1, "%.2f")) {
+      if (g_ui.optionSliderFloat(o.slider, &value, 0, 1, "%.2f")) {
         const int hundredths = std::clamp(int(std::lround(value * 100)), 0, 100);
         changed |= o.value.exchange(hundredths) != hundredths;
       }
@@ -309,6 +391,67 @@ void drawMaterialOptions() {
     if (!saveOptions())
       g_status = "could not write " + optionsFile().string();
   }
+}
+
+// The FreeFlow section. (How fine it is, the runtime's own panel says: that is
+// the machine's to decide, not the game's.)
+void drawEffectOptions() {
+  readOptions();
+  const auto checkbox = g_ui.optionCheckbox ? g_ui.optionCheckbox : g_ui.checkbox;
+  bool changed = false;
+  const auto set = [&](EffectOption &option, int value) {
+    if (option.value.exchange(value) != value) {
+      option.told = false, changed = true;
+      if (&option == &g_effects[kSimulate]) // the water hangs on it
+        g_effects[kWater].told = false;
+    }
+  };
+  const auto tip = [&](const char *text) {
+    if (text && g_ui.isItemHovered(0))
+      g_ui.setTooltip(text);
+  };
+  for (int i = 0; i < kEffectOptions; ++i) {
+    auto &option = g_effects[i];
+    if (option.part && !g_effects[option.part].value.load())
+      continue;
+    if (const char *heading = i == kExplosions ? "Fire, smoke and steam" : i == kWater ? "Water" : i == kBlood ? "Blood" : nullptr) {
+      g_ui.separator();
+      g_ui.text(heading);
+    }
+    if (i == kSmokeRed) {
+      float colour[3];
+      for (int k = 0; k < 3; ++k)
+        colour[k] = g_effects[kSmokeRed + k].value.load() / 100.0f;
+      if (g_ui.optionColorEdit3("Smoke colour", colour))
+        for (int k = 0; k < 3; ++k)
+          set(g_effects[kSmokeRed + k], std::clamp(int(std::lround(colour[k] * 100)), 0, 100));
+      tip("Of explosions and fires. Too dark, and the smoke loses its shape.");
+    }
+    if (!option.label)
+      continue;
+    if (option.most > 0) {
+      float value = option.value.load() / 100.0f;
+      if (g_ui.optionSliderFloat(option.label, &value, option.least, option.most, option.most > 200 ? "%.0f" : "%.2f"))
+        set(option, option.clamped(int(std::lround(value * 100))));
+    } else {
+      int on = option.value.load();
+      if (checkbox(option.label, &on))
+        set(option, on != 0);
+    }
+    tip(option.tip);
+    // (One switch for them all: nothing else to set while it is off.)
+    if (i == kSimulate && !option.value.load())
+      break;
+    if (i == kSimulate && !g_effectsAvailable.load(std::memory_order_relaxed))
+      g_ui.textWrapped("The game's own fire and smoke are shown: OpenRemix's FreeFlow switch is off, or this"
+                       " runtime or graphics card cannot simulate them.");
+  }
+  if (g_effects[kSimulate].value.load() && g_ui.button("Defaults", 0, 0))
+    for (auto &option : g_effects)
+      if (&option != &g_effects[kSimulate])
+        set(option, option.initial());
+  if (changed && !saveOptions())
+    g_status = "could not write " + optionsFile().string();
 }
 
 std::filesystem::path mapFile(const std::string &map) {
@@ -745,6 +888,9 @@ void drawPanel(void *) {
   if (beginSection("Materials"))
     drawMaterialOptions();
   endSection();
+  if (beginSection("FreeFlow"))
+    drawEffectOptions();
+  endSection();
   if (beginSection("Map lights"))
     drawMapLights();
   endSection();
@@ -845,6 +991,38 @@ bool particleLights() {
   readOptions();
   return g_particleLights.load(std::memory_order_relaxed) && !g_particleLightsForcedOff;
 }
+
+EffectOptions effectOptions() {
+  readOptions();
+  EffectOptions o;
+  const auto on = [](int option) {
+    return g_effects[kSimulate].value.load(std::memory_order_relaxed) && g_effects[option].value.load(std::memory_order_relaxed);
+  };
+  o.explosions = on(kExplosions), o.fires = on(kFires), o.steam = on(kSteam), o.blood = on(kBlood);
+  return o;
+}
+
+bool takeSetting(std::string &key, std::string &value) {
+  readOptions();
+  std::lock_guard<std::mutex> lock(g_lock);
+  for (auto &option : g_effects) {
+    if (!option.key || option.told)
+      continue;
+    option.told = true;
+    char text[32];
+    if (option.most > 0)
+      std::snprintf(text, sizeof(text), "%.2f", option.value.load() / 100.0);
+    else
+      std::snprintf(text, sizeof(text), "%d",
+                    option.value.load() && (&option != &g_effects[kWater] || g_effects[kSimulate].value.load()));
+    key = option.key;
+    value = text;
+    return true;
+  }
+  return false;
+}
+
+void setEffectsAvailable(bool available) { g_effectsAvailable.store(available, std::memory_order_relaxed); }
 
 bool edited(uint64_t hash, LightParams &out, uint64_t &revision) {
   std::lock_guard<std::mutex> lock(g_lock);

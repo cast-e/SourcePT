@@ -1423,7 +1423,11 @@ int leafAt(const Bsp &bsp, const float p[3]) {
   return index < 0 ? -1 - index : -1;
 }
 
+std::string materialPath(std::string name);
+std::vector<MapDecal> g_mapDecals;
+
 void parseMapCameras(const Bsp &bsp) {
+  g_mapDecals.clear();
   const auto [text, length] = bsp.lump<char>(kEntities);
   if (!text)
     return;
@@ -1444,6 +1448,12 @@ void parseMapCameras(const Bsp &bsp) {
                                          &g_world.playerOrigin[1], &g_world.playerOrigin[2]) == 3;
       std::sscanf(kv.values["angles"].c_str(), "%f %f %f", &g_world.playerAngles[0],
                   &g_world.playerAngles[1], &g_world.playerAngles[2]);
+    }
+    if (classname == "infodecal") {
+      MapDecal decal;
+      decal.material = materialPath(kv.values["texture"]);
+      if (std::sscanf(kv.values["origin"].c_str(), "%f %f %f", &decal.origin[0], &decal.origin[1], &decal.origin[2]) == 3)
+        g_mapDecals.push_back(decal);
     }
     if (classname != "sky_camera" || g_world.skyCamera)
       continue;
@@ -4660,16 +4670,20 @@ bool build(const Bsp &bsp) {
   // behindOf: a 3D skybox geometry's counterpart for its pieces inside the
   // map's space (role 2), where the backdrop is on.
   std::unordered_map<const Geometry *, Geometry *> behindOf;
+  // terrain: the face at hand is a displacement, whose groups are the runtime's
+  // TERRAIN (waves break on that alone: waterShoreTerrain).
+  bool terrain = false;
   std::function<Geometry &(const float *, bool, int, bool, int)> groupFor =
       [&](const float *centroid, bool sky, int materialIndex, bool skybox, int role) -> Geometry & {
     // (The skybox's unlit faces are lit by the path tracer, as its props: PropPart::skyMaterial.)
     if (skybox)
       materialIndex = litMaterial(materialIndex);
     const auto &m = g_world.materials[materialIndex];
+    const uint32_t categories = m.categories | (terrain ? uint32_t(REMIXAPI_INSTANCE_CATEGORY_BIT_TERRAIN) : 0u);
     std::array<int32_t, 6> key = {int32_t(std::floor(centroid[0] / kCell)), int32_t(std::floor(centroid[1] / kCell)),
                                   int32_t(std::floor(centroid[2] / kCell)),
                                   int32_t(sky) | (skybox ? 2 : 0) | (m.noCull ? 4 : 0) | role << 3,
-                                  m.alphaTest ? m.alphaRef + 1 : 0, int32_t(m.categories)};
+                                  m.alphaTest ? m.alphaRef + 1 : 0, int32_t(categories)};
     auto &group = g_world.groups[key];
     if (!group.id) {
       group.sky = sky;
@@ -4678,7 +4692,7 @@ bool build(const Bsp &bsp) {
       group.noCull = m.noCull;
       group.alphaTest = m.alphaTest;
       group.alphaRef = m.alphaRef;
-      group.categories = m.categories;
+      group.categories = categories;
       group.id = XXH3_64bits_withSeed(key.data(), sizeof(key), 0x6273707764ull) | 1;
     }
     Geometry &geometry = group.surfaces[uint32_t(materialIndex)];
@@ -5027,6 +5041,7 @@ bool build(const Bsp &bsp) {
       }
     };
 
+    terrain = face.dispInfo >= 0 && !sky && !skyboxFace;
     if (face.dispInfo >= 0 && dispInfos && size_t(face.dispInfo) < dispInfoCount && corners.size() == 4) {
       // Displacement: a (2^power+1)^2 grid over the face, offset per vertex;
       // the corners start at the one nearest the displacement's start.
@@ -5663,6 +5678,24 @@ static void loadSkyFace(KeyValues &values, SkyboxFace &image) {
 
 const SkyboxImages &skyboxImages() { return g_world.skyboxImages; }
 
+bool subRectMaterial(const std::string &name, std::string &page, float low[2], float high[2]) {
+  KeyValues kv, of;
+  if (!loadMaterial(name, kv) || kv.shader != "subrect")
+    return false;
+  float at[2], size[2];
+  page = lower(kv.values["$material"]);
+  if (std::sscanf(kv.values["$pos"].c_str(), "%f %f", at, at + 1) != 2 ||
+      std::sscanf(kv.values["$size"].c_str(), "%f %f", size, size + 1) != 2 || !loadMaterial(page, of))
+    return false;
+  uint32_t width = 0, height = 0;
+  std::vector<uint8_t> pixels;
+  if (!textureRgba(of.values["$basetexture"], width, height, pixels) || !width || !height)
+    return false;
+  low[0] = at[0] / width, low[1] = at[1] / height;
+  high[0] = (at[0] + size[0]) / width, high[1] = (at[1] + size[1]) / height;
+  return true;
+}
+
 bool textureRgba(const std::string &name, uint32_t &width, uint32_t &height, std::vector<uint8_t> &rgba) {
   ensureFileSystem();
   std::vector<std::vector<uint8_t>> frames;
@@ -5848,6 +5881,7 @@ const std::string &loadTimings() { return g_loadTimings; }
 bool active() { return g_active; }
 
 const std::string &mapName() { return g_world.map; }
+const std::vector<MapDecal> &mapDecals() { return g_mapDecals; }
 
 bool isDetailSpriteMaterial(const char *materialName) {
   return materialName && *materialName && g_detailMaterial == materialName;
