@@ -527,7 +527,7 @@ bool fireSmokeMaterial(const char *name) {
 }
 
 std::vector<SpriteSource> spriteSources(const particles::Vertex *vertices, uint32_t count,
-                                        const float (*toWorld)[4], float gain, bool fire, bool useAlpha) {
+                                        const float (*toWorld)[4], float gain, bool fire, bool useAlpha, bool unseen) {
   std::vector<SpriteSource> out;
   if (!vertices || !count)
     return out;
@@ -568,7 +568,7 @@ std::vector<SpriteSource> spriteSources(const particles::Vertex *vertices, uint3
     source.density = fire ? brightness * std::max(gain, 1.f) * (useAlpha ? alpha : 1.f) : alpha;
     source.density = std::min(source.density, 4.f);
     source.shade = std::min(brightness * std::max(gain, 1.f), 1.f);
-    if (source.radius > 0 && source.density > 1e-3f)
+    if (source.radius > 0 && (unseen || source.density > 1e-3f))
       out.push_back(source);
   }
   return out;
@@ -873,6 +873,27 @@ float FireTracker::beside(const Fire &fire, const float position[3]) const {
   return std::sqrt(d2);
 }
 
+float FireTracker::ahead(const Fire &fire, const float position[3]) const {
+  const float *v = fire.velocity;
+  if (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] < m_settings.slowest * m_settings.slowest)
+    return beside(fire, position);
+  Fire swept = fire;
+  for (int a = 0; a < 3; ++a) {
+    // (Half as far again: frames differ, and it may still gain speed.)
+    const float way = v[a] * float(m_seconds) * 1.5f;
+    (way < 0 ? swept.low : swept.high)[a] += way;
+  }
+  return beside(swept, position);
+}
+
+float FireTracker::flight(double seconds) const {
+  return m_settings.reach + m_settings.fastest * float(std::clamp(seconds, 1 / 60., .1)) * 1.5f;
+}
+
+namespace {
+bool seen(const SpriteSource &p) { return p.density > 1e-3f; }
+} // namespace
+
 bool FireTracker::noteFlames(const std::vector<SpriteSource> &sprites) {
   std::lock_guard<std::mutex> lock(m_mutex);
   if (sprites.empty())
@@ -886,23 +907,122 @@ bool FireTracker::noteFlames(const std::vector<SpriteSource> &sprites) {
       m_sprites.push_back(p);
   const bool room = m_taken < m_settings.maxFires;
   for (const auto &f : m_fires)
-    if (beside(f, mean) < m_settings.reach && (f.shown || (room && f.young && !f.taken && f.age < kUndecided)))
+    if (ahead(f, mean) < m_settings.reach && (f.shown || (room && f.young && !f.taken && f.age < kUndecided)))
       return true;
   for (const auto &f : m_fires)
     if (beside(f, mean) < m_settings.reach)
       return false;
+  // Where none was: one of the runtime's, thrown (update tells; a fire that
+  // only began beside it is known by the next frame).
+  for (const auto &f : m_fires)
+    if (f.shown && beside(f, mean) < flight(m_seconds))
+      return true;
   // Nobody's: a new fire, or one that comes into view.
-  return room && sprites.size() < kBurning &&
+  return room && std::count_if(sprites.begin(), sprites.end(), seen) < kBurning &&
          distanceSquared(mean, m_eye) < m_settings.farthest * m_settings.farthest;
 }
 
 bool FireTracker::ownsSmoke(const float p[3]) const {
   std::lock_guard<std::mutex> lock(m_mutex);
+  return smokeOf(p);
+}
+
+bool FireTracker::ownsSmoke(const std::vector<SpriteSource> &puffs) const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  size_t own = 0;
+  for (const auto &p : puffs)
+    own += p.radius < kFogRadius && smokeOf(p.position);
+  return own * 2 > puffs.size();
+}
+
+// Finds a fire's newest sprites, those where none was a moment ago, and from
+// them whether it flies, where it is and how fast.
+void FireTracker::fly(Fire &f, const std::vector<SpriteSource> &sprites, double seconds) const {
+  const auto &s = m_settings;
+  constexpr double kMoment = .025, kKept = .1; // s
+  constexpr float kApart = 8, kRise = 100;     // units, units/s: a sprite's own way
+  for (auto &p : f.past)
+    p.age += seconds;
+  f.landed += seconds;
+  // The youngest that is old enough; at few frames a second the last one.
+  const Fire::Past *then = nullptr;
+  for (const auto &p : f.past)
+    if (p.age >= kMoment)
+      then = &p;
+  if (then && then->age < 4 * kKept) {
+    const float apart = kApart + kRise * float(then->age);
+    float middle[3] = {};
+    uint32_t count = 0;
+    for (const auto &p : sprites) {
+      if (std::any_of(then->at.begin(), then->at.end(),
+                      [&](const auto &q) { return distanceSquared(q.data(), p.position) < apart * apart; }))
+        continue;
+      for (int a = 0; a < 3; ++a)
+        middle[a] += p.position[a];
+      ++count;
+    }
+    if (count >= 2) {
+      float outside = 0;
+      for (int a = 0; a < 3; ++a) {
+        middle[a] /= float(count);
+        const float d = std::max({then->low[a] - middle[a], middle[a] - then->high[a], 0.f});
+        outside += d * d;
+      }
+      // They were born all along the last moment's way: the prop is at its end.
+      float velocity[3], speed = 0;
+      const float *from = f.headKnown ? f.head : f.mean;
+      for (int a = 0; a < 3; ++a) {
+        velocity[a] = seconds > 0 ? (middle[a] - from[a]) / float(seconds) : 0;
+        speed += velocity[a] * velocity[a];
+      }
+      speed = std::sqrt(speed);
+      if (!f.flying && outside > 8 * 8 && std::sqrt(outside) > s.flying * .4f * float(then->age)) {
+        f.flying = true, f.slow = 0;
+        // (The first middle is measured from where it stood.)
+        for (int a = 0; a < 3; ++a)
+          f.headVelocity[a] = std::clamp((middle[a] - f.mean[a]) / float(then->age), -s.fastest, s.fastest);
+      } else if (f.flying && f.headKnown) {
+        const float share = float(1 - std::exp(-seconds / .05));
+        for (int a = 0; a < 3; ++a)
+          f.headVelocity[a] += (std::clamp(velocity[a], -s.fastest, s.fastest) - f.headVelocity[a]) * share;
+      }
+      std::copy(middle, middle + 3, f.head);
+      f.headKnown = f.flying;
+    } else if (f.flying) {
+      // None born: it is taken to go on, more slowly.
+      const float share = float(std::exp(-seconds / .06));
+      for (int a = 0; a < 3; ++a)
+        f.head[a] += f.headVelocity[a] * float(seconds) * .5f, f.headVelocity[a] *= share;
+    }
+    if (f.flying) {
+      const float *v = f.headVelocity;
+      const bool fast = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > s.flying * s.flying * .25f;
+      f.slow = fast ? 0 : f.slow + seconds;
+      f.landed = 0;
+      if (f.slow > .1)
+        f.flying = f.headKnown = false;
+    }
+  }
+  Fire::Past now;
+  now.at.reserve(sprites.size());
+  std::copy(sprites[0].position, sprites[0].position + 3, now.low);
+  std::copy(sprites[0].position, sprites[0].position + 3, now.high);
+  for (const auto &p : sprites) {
+    now.at.push_back({p.position[0], p.position[1], p.position[2]});
+    for (int a = 0; a < 3; ++a)
+      now.low[a] = std::min(now.low[a], p.position[a]), now.high[a] = std::max(now.high[a], p.position[a]);
+  }
+  while (f.past.size() > 1 && f.past[1].age >= kMoment)
+    f.past.erase(f.past.begin());
+  f.past.push_back(std::move(now));
+}
+
+bool FireTracker::smokeOf(const float p[3]) const {
   for (const auto &f : m_fires) {
     if (!f.shown)
       continue;
     const float base[3] = {p[0], p[1], std::clamp(p[2], f.low[2], f.high[2])};
-    if (beside(f, base) < m_settings.smokeReach && p[2] > f.low[2] - m_settings.smokeReach &&
+    if (ahead(f, base) < m_settings.smokeReach && p[2] > f.low[2] - m_settings.smokeReach &&
         p[2] < f.high[2] + m_settings.smokeHeight)
       return true;
   }
@@ -921,7 +1041,7 @@ bool FireTracker::ownsLight(const float position[3], const float color[3]) const
     return false;
   std::lock_guard<std::mutex> lock(m_mutex);
   for (const auto &f : m_fires)
-    if (f.warm && beside(f, position) < m_settings.reach)
+    if (f.warm && ahead(f, position) < m_settings.reach)
       return true;
   return false;
 }
@@ -929,6 +1049,7 @@ bool FireTracker::ownsLight(const float position[3], const float color[3]) const
 std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camera) {
   std::lock_guard<std::mutex> lock(m_mutex);
   seconds = std::max(seconds, 0.0);
+  m_seconds = std::min(seconds, .1);
   const auto &s = m_settings;
   auto distance = [&](const Fire &f) { return beside(f, camera.eye); };
   // The sprites to their fires: a known one's within reach, else a new one's.
@@ -939,7 +1060,7 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
     size_t best = grown.size();
     float nearest = s.reach;
     for (size_t i = 0; i < grown.size(); ++i) {
-      const float d = beside(grown[i], p.position);
+      const float d = i < known ? ahead(grown[i], p.position) : beside(grown[i], p.position);
       if (d < nearest)
         nearest = d, best = i;
     }
@@ -961,13 +1082,56 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
       }
   }
   m_sprites.clear();
+  // One the runtime shows whose sprites are gone, and new ones within its
+  // flight: it was thrown, and stays the fire it was.
+  std::vector<bool> thrown(grown.size());
+  for (size_t i = 0; i < known; ++i) {
+    if (!grown[i].shown || grown[i].unseen > 0 || !of[i].empty())
+      continue;
+    size_t best = grown.size();
+    float nearest = flight(seconds);
+    for (size_t j = known; j < grown.size(); ++j) {
+      const float centre[3] = {grown[j].centre(0), grown[j].centre(1), grown[j].centre(2)};
+      const float d = beside(grown[i], centre);
+      if (!of[j].empty() && d < nearest)
+        nearest = d, best = j;
+    }
+    if (best < grown.size())
+      of[i].swap(of[best]);
+  }
+  // New ones beside the sprites it has now are its own as well; what else is
+  // new within its flight was left on its way, and the runtime's at once.
+  for (size_t i = 0; i < known; ++i) {
+    if (!grown[i].shown || grown[i].unseen > 0 || of[i].empty())
+      continue;
+    Fire now;
+    std::copy(of[i][0].position, of[i][0].position + 3, now.low);
+    std::copy(of[i][0].position, of[i][0].position + 3, now.high);
+    for (const auto &p : of[i])
+      for (int a = 0; a < 3; ++a)
+        now.low[a] = std::min(now.low[a], p.position[a]), now.high[a] = std::max(now.high[a], p.position[a]);
+    for (size_t j = known; j < grown.size(); ++j) {
+      if (of[j].empty())
+        continue;
+      if (std::any_of(of[j].begin(), of[j].end(), [&](const SpriteSource &p) { return beside(now, p.position) < s.reach; })) {
+        of[i].insert(of[i].end(), of[j].begin(), of[j].end());
+        of[j].clear();
+        continue;
+      }
+      const float centre[3] = {grown[j].centre(0), grown[j].centre(1), grown[j].centre(2)};
+      thrown[j] = thrown[j] || beside(grown[i], centre) < flight(seconds);
+    }
+  }
+  for (size_t j = grown.size(); j-- > known;)
+    if (of[j].empty())
+      grown.erase(grown.begin() + ptrdiff_t(j)), of.erase(of.begin() + ptrdiff_t(j)), thrown.erase(thrown.begin() + ptrdiff_t(j));
   m_fires.swap(grown);
   for (size_t i = 0; i < m_fires.size(); ++i) {
     auto &f = m_fires[i];
-    f.sprites = uint32_t(of[i].size());
+    f.sprites = uint32_t(std::count_if(of[i].begin(), of[i].end(), seen));
     f.age += i < known ? seconds : 0;
     if (i >= known)
-      f.young = f.sprites < kBurning;
+      f.young = f.sprites < kBurning || thrown[i];
     f.held = false;
     if (of[i].empty()) {
       f.unseen += seconds;
@@ -977,6 +1141,15 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
     for (const auto &p : of[i])
       for (int a = 0; a < 3; ++a)
         mean[a] += p.position[a] / float(of[i].size());
+    if (f.unseen > 0)
+      f.past.clear(), f.flying = f.headKnown = false;
+    fly(f, of[i], seconds);
+    // (Those yet to fade in told where it is; they burn once they are seen.)
+    of[i].erase(std::remove_if(of[i].begin(), of[i].end(), [](const SpriteSource &p) { return !seen(p); }), of[i].end());
+    if (of[i].empty()) {
+      f.unseen += seconds;
+      continue;
+    }
     if (i >= known || f.unseen > 0)
       std::fill(f.velocity, f.velocity + 3, 0.f);
     else if (seconds > 0) {
@@ -1000,10 +1173,51 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
     // The engine's new flames start as points: one that has several is a fire
     // of its later size from the start, or its flames came a third of a second late.
     const bool growing = f.young && f.age < s.growSeconds && f.sprites > 1;
-    f.flames = largest < s.smallest && !growing ? std::vector<FlameSource>{} : flamesOf(of[i], s, f.group);
+    // Flying, or just come to rest: the sprites at the prop alone.
+    std::vector<SpriteSource> base;
+    if (f.flying || f.landed < 1) {
+      const float near2 = f.flying ? 40.f * 40.f : s.reach * s.reach;
+      for (const auto &p : of[i])
+        if (distanceSquared(p.position, f.head) < near2)
+          base.push_back(p);
+    }
+    f.flames = largest < s.smallest && !growing ? std::vector<FlameSource>{}
+                                                : flamesOf(base.empty() ? of[i] : base, s, f.group);
+    if (f.flying) {
+      // A few large ones about the prop.
+      f.flames.clear();
+      float spread[3] = {};
+      for (const auto &p : base)
+        for (int a = 0; a < 3; ++a)
+          spread[a] = std::max(spread[a], std::min(std::fabs(p.position[a] - f.head[a]), 16.f));
+      const float *v = f.headVelocity;
+      const float lead = std::min(s.leadSeconds, s.farthestLead / std::max(std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]), 1.f));
+      for (uint32_t n = 0; n < s.flyingFlames; ++n) {
+        FlameSource flame;
+        const float turn = float(n) / float(s.flyingFlames) * 6.2831853f;
+        const float side[3] = {std::cos(turn), std::sin(turn), n % 2 ? .7f : -.7f};
+        for (int a = 0; a < 3; ++a) {
+          flame.velocity[a] = f.headVelocity[a];
+          flame.position[a] = f.head[a] + side[a] * spread[a] * .7f + f.headVelocity[a] * lead;
+        }
+        flame.radius = s.flyingRadius;
+        flame.density = 1;
+        flame.group = f.group;
+        f.flames.push_back(flame);
+      }
+      continue;
+    }
     if (growing)
       for (auto &flame : f.flames)
         flame.radius = std::max(flame.radius, s.growRadius);
+    // At rest again: the last of its trail goes out, which is no movement, and
+    // it burns at once as it did on its way.
+    if (!base.empty()) {
+      std::fill(f.velocity, f.velocity + 3, 0.f);
+      for (auto &flame : f.flames)
+        flame.radius = std::max(flame.radius, s.growRadius), flame.density = std::max(flame.density, .9f);
+      continue;
+    }
     const float speed = std::sqrt(f.velocity[0] * f.velocity[0] + f.velocity[1] * f.velocity[1] + f.velocity[2] * f.velocity[2]);
     if (speed > s.slowest)
       for (auto &flame : f.flames)
@@ -1032,13 +1246,24 @@ std::vector<FlameSource> FireTracker::update(double seconds, const Camera &camer
       f.taken = f.shown = f.warm = f.young = false, f.burning = f.fed = 0;
     taken += f.taken;
   }
-  while (taken < s.maxFires) {
+  while (true) {
     Fire *next = nullptr;
     for (auto &f : m_fires)
       if (!f.taken && !f.flames.empty() && f.unseen <= 0 && distance(f) < (next ? distance(*next) : s.farthest))
         next = &f;
     if (!next)
       break;
+    if (taken >= s.maxFires) {
+      // One that is out, and only waits to be seen again, makes room.
+      Fire *out = nullptr;
+      for (auto &f : m_fires)
+        if (f.taken && !f.held && f.unseen > (out ? out->unseen : 0))
+          out = &f;
+      if (!out)
+        break;
+      out->taken = out->shown = out->warm = out->young = false, out->burning = out->fed = 0;
+      --taken;
+    }
     next->taken = true;
     ++taken;
   }

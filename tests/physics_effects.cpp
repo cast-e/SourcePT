@@ -321,6 +321,109 @@ int main() {
     }
   }
   {
+    // Thrown fires: once the runtime has one, the engine's sprites stay away
+    // and it stays one fire, however fast it is and however long the frames.
+    // `held`: its sprites move with it; else they stay where they were born.
+    bool thrownFailed = false;
+    for (const float fps : {20.f, 30.f, 60.f, 144.f})
+      for (const float speed : {500.f, 1500.f, 4000.f})
+        for (const bool held : {true, false}) {
+          FireTracker thrown;
+          const float dt = 1 / fps;
+          std::vector<std::pair<double, float>> born; // when, where
+          uint64_t group = 0;
+          float x = 0, sign = 1;
+          int drawn = 0, others = 0;
+          size_t fires = 0;
+          double time = 0;
+          for (int step = 0; time < 3; ++step, time += dt) {
+            // At rest for a second, then back and forth with sudden turns.
+            if (time > 1)
+              x += sign * speed * dt;
+            if (std::fabs(x) > 600)
+              sign = x > 0 ? -1.f : 1.f;
+            std::vector<SpriteSource> sprites;
+            if (held)
+              for (int i = 0; i < 40; ++i)
+                sprites.push_back({{x + float(i % 7) * 4, float(i % 5) * 4, float(i % 9) * 5}, 12, .5f, true});
+            else {
+              for (int i = 0; i < std::max(int(60 * dt + .5f), 1); ++i)
+                born.push_back({time, x});
+              born.erase(std::remove_if(born.begin(), born.end(), [&](const auto &b) { return time - b.first > .5; }), born.end());
+              for (const auto &b : born)
+                sprites.push_back({{b.second, 0, 20 + float(time - b.first) * 80}, 14, .5f});
+            }
+            const bool replaced = thrown.noteFlames(sprites);
+            const auto out = thrown.update(dt, Camera{});
+            fires = std::max(fires, thrown.status().size());
+            if (time < .9) {
+              group = out.empty() ? group : out[0].group;
+              continue;
+            }
+            drawn += !replaced;
+            others += held && std::any_of(out.begin(), out.end(), [&](const FlameSource &f) { return f.group != group; });
+          }
+          if (drawn || others || (held && fires > 1))
+            std::fprintf(stderr, "at %.0f units/s, %.0f fps, %s: %d frames drawn, %d of other fires, %zu fires at once\n", speed, fps,
+                         held ? "held" : "left behind", drawn, others, fires);
+          thrownFailed |= drawn || others || (held && fires > 1);
+        }
+    require(!thrownFailed, "A thrown fire was the engine's again, or several");
+    // Its flames are at the prop, not along the sprites it left; and at rest
+    // again they stay there. Its smoke is its own, however long the trail.
+    for (const float fps : {30.f, 60.f, 144.f}) {
+      FireTracker thrown;
+      const float dt = 1 / fps, speed = 1000;
+      std::vector<std::pair<double, std::array<float, 3>>> born;
+      float x = 0;
+      int count = 0;
+      for (double time = 0; time < 3; time += dt) {
+        const bool flies = time > 1 && time < 2;
+        x += flies ? speed * dt : 0;
+        for (; count < time * 500; ++count)
+          born.push_back({time, {x + float(count % 7) * 5 - 15, float(count % 5) * 6 - 12, 20 + float(count % 9) * 5}});
+        born.erase(std::remove_if(born.begin(), born.end(), [&](const auto &b) { return time - b.first > .5; }), born.end());
+        std::vector<SpriteSource> sprites;
+        for (const auto &b : born)
+          sprites.push_back({{b.second[0], b.second[1], b.second[2] + float(time - b.first) * 60}, 10,
+                             time - b.first < .04 ? 0.f : .5f, true}); // (they fade in)
+        thrown.noteFlames(sprites);
+        const auto out = thrown.update(dt, Camera{});
+        const bool settled = (time > 1.3 && time < 1.95) || time > 2.4;
+        if (settled)
+          require(!out.empty(), "A thrown fire went out");
+        for (const auto &f : out)
+          if (settled) {
+            // (Ahead of it in flight, by leadSeconds.)
+            const float off = f.position[0] - x - (flies ? FireSettings{}.leadSeconds * speed : 0);
+            require(std::fabs(off) < 90, "A thrown fire did not burn at its prop");
+            require(flies ? std::fabs(f.velocity[0] - speed) < speed * .3f : f.velocity[0] == 0,
+                    "A thrown fire's velocity was not the prop's");
+          }
+        if (time > 1.8 && time < 1.95) {
+          std::vector<SpriteSource> trail, others;
+          for (int i = 0; i < 20; ++i)
+            trail.push_back({{x * float(i) / 20, 0, 60}, 40, .5f}), others.push_back({{x * float(i) / 20, 900, 60}, 40, .5f});
+          require(thrown.ownsSmoke(trail) && !thrown.ownsSmoke(others), "A thrown fire's trail of smoke was not its own");
+        }
+      }
+    }
+    // Another fire that burns near a thrown one's way, too far to be taken,
+    // is drawn all the same.
+    FireSettings one;
+    one.maxFires = 1;
+    FireTracker two(one);
+    const auto at = [](float x, float y) {
+      std::vector<SpriteSource> v;
+      for (int i = 0; i < 20; ++i)
+        v.push_back({{x + float(i % 5) * 4, y + float(i / 5) * 4, 20}, 12, .5f});
+      return v;
+    };
+    for (int step = 0; step < 60; ++step)
+      two.noteFlames(at(0, 0)), two.noteFlames(at(0, 200)), two.update(.016, Camera{});
+    require(two.noteFlames(at(0, 0)) != two.noteFlames(at(0, 200)), "A fire past the most, near another, was not drawn");
+  }
+  {
     // A pyre (d1_town_01's): 45 fires on 300 x 250 units, their sprites rising.
     std::vector<SpriteSource> pyre;
     for (int i = 0; i < 45; ++i)
