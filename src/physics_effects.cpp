@@ -1509,46 +1509,69 @@ std::vector<SteamSource> SteamTracker::update(double seconds, const Camera &came
       continue;
     }
     // Its sources: the sprites, merged on a grid that coarsens until they fit.
+    // Another grid moves every source, and the smoke they hold with them: it
+    // stays while they fit half as many again, and until a finer one has room.
     c.sources.clear();
-    for (float cell = 4; cell < 4096 && c.sources.empty() && c.largest >= s.smallest; cell *= 1.5f) {
-      struct Sum {
-        int32_t at[3];
-        double weight = 0, position[3] = {}, radius = 0, shade = 0, clear = 1;
-      };
-      std::vector<Sum> sums;
-      bool fits = true;
+    if (c.largest < s.smallest)
+      continue;
+    struct Sum {
+      int32_t at[3];
+      double weight = 0, position[3] = {}, square = 0, radius = 0, shade = 0, clear = 1;
+    };
+    std::vector<Sum> sums;
+    const auto merge = [&](float cell, uint32_t most) {
+      sums.clear();
+      std::unordered_map<uint64_t, size_t> places;
       for (const auto &p : of[i]) {
         int32_t at[3];
+        uint64_t key = 0;
         for (int a = 0; a < 3; ++a)
-          at[a] = int32_t(std::floor(p.position[a] / cell));
-        auto it = std::find_if(sums.begin(), sums.end(), [&](const Sum &sum) { return std::equal(at, at + 3, sum.at); });
-        if (it == sums.end()) {
-          if (sums.size() >= s.maxSources) {
-            fits = false;
-            break;
-          }
+          at[a] = int32_t(std::floor(p.position[a] / cell)), key = key << 21 | (uint32_t(at[a]) & 0x1fffff);
+        const auto [it, added] = places.try_emplace(key, sums.size());
+        if (added) {
+          if (sums.size() >= most)
+            return false;
           sums.push_back({{at[0], at[1], at[2]}});
-          it = sums.end() - 1;
         }
+        Sum &sum = sums[it->second];
         const double w = std::max(p.density, 1e-3f);
-        it->weight += w;
-        for (int a = 0; a < 3; ++a)
-          it->position[a] += w * p.position[a];
-        it->radius += w * p.radius;
-        it->shade += w * p.shade;
-        it->clear *= 1 - std::min(p.density, .95f);
+        sum.weight += w;
+        for (int a = 0; a < 3; ++a) {
+          const double inside = p.position[a] - double(at[a]) * cell;
+          sum.position[a] += w * inside;
+          sum.square += w * inside * inside;
+        }
+        sum.radius += w * p.radius;
+        sum.shade += w * p.shade;
+        sum.clear *= 1 - std::min(p.density, .95f);
       }
-      if (!fits)
-        continue;
-      for (const auto &sum : sums) {
-        SteamSource out;
-        for (int a = 0; a < 3; ++a)
-          out.position[a] = float(sum.position[a] / sum.weight);
-        out.radius = float(sum.radius / sum.weight);
-        out.density = float(1 - sum.clear);
-        out.shade = float(sum.shade / sum.weight);
-        c.sources.push_back(out);
+      return true;
+    };
+    constexpr float kStep = 1.5f;
+    if (c.cell <= 0)
+      c.cell = 4;
+    else
+      while (c.cell > 4 && merge(c.cell / kStep, s.maxSources * 6 / 10))
+        c.cell = std::max(c.cell / kStep, 4.f);
+    if (!merge(c.cell, s.maxSources * 3 / 2))
+      do
+        c.cell *= kStep;
+      while (c.cell < 4096 && !merge(c.cell, s.maxSources));
+    for (const auto &sum : sums) {
+      SteamSource out;
+      double spread = sum.square / sum.weight;
+      for (int a = 0; a < 3; ++a) {
+        const double inside = sum.position[a] / sum.weight;
+        out.position[a] = float(double(sum.at[a]) * c.cell + inside);
+        spread -= inside * inside;
       }
+      // As wide as what it stands for, or a coarse grid's sources are balls
+      // with nothing between them. (The runtime makes a source's sphere about
+      // .4 of a sprite's half size, thus the 3.5.)
+      out.radius = float(sum.radius / sum.weight + 3.5 * std::sqrt(std::max(spread, 0.) / 3));
+      out.density = float(1 - sum.clear);
+      out.shade = float(sum.shade / sum.weight);
+      c.sources.push_back(out);
     }
   }
   // One not drawn: gone, or only out of view (its sources go on).
