@@ -20,6 +20,7 @@
 // While physics effects are on, the explosion materials are not drawn and
 // the dlights that light an explosion (replacedLight) are left to the
 // runtime, which lights its fire itself.
+#include "burning_props.h"
 #include "particles.h"
 
 #include <array>
@@ -364,9 +365,13 @@ private:
 // prop: while a fire flies only its newest sprites are its base, which are
 // where the prop is, and the simulation makes the trail.
 //
+// Where the game tells what burns (noteProps), none of that is guessed: a fire
+// with one prop is where the prop is and as fast, from its first frame. Props
+// that burn side by side are one fire until one of them is thrown.
+//
 // Out of the camera's view the engine draws no sprites, so a fire there is
 // kept as it was last seen (its light still reaches what is in view), for
-// holdSeconds.
+// holdSeconds; it goes along with its prop.
 struct FireSettings {
   float reach = 72;           // units: sprites within this of a fire (beside its bounds) are its own
   float smokeReach = 96, smokeHeight = 400; // units beside and above a fire its smoke may be
@@ -391,6 +396,9 @@ struct FireSettings {
   uint32_t flyingFlames = 6;  // of so many flames, larger and full strength (the runtime
   float flyingRadius = 9;     // fills the way between two frames for each)
   float leadSeconds = .2f;
+  // A fire that begins spreads over its prop and rises, which is no movement:
+  // so long after it was first seen it does not fly or drift, nor drift upwards.
+  double spreadSeconds = .3, riseSeconds = 1;
   float farthestLead = 400; // units, of a flying one
   // The engine fades a new fire's sprites in: at their strength it would
   // hardly catch. For its first kindleSeconds its strongest flame has at
@@ -415,6 +423,8 @@ struct FlameSource {
 class FireTracker {
 public:
   explicit FireTracker(const FireSettings &settings = {}) : m_settings(settings) {}
+  // Before update, each frame: everything that burns, where the game tells.
+  void noteProps(const std::vector<burning_props::Prop> &props);
   // A flame draw's sprites (world). True: the runtime shows this fire, the
   // draw is not needed.
   bool noteFlames(const std::vector<SpriteSource> &sprites);
@@ -459,8 +469,29 @@ private:
     bool flying = false, headKnown = false;
     float head[3] = {}, headVelocity[3] = {}; // the middle of the newest
     double slow = 0, landed = 1e9;            // seconds: no longer fast; since it flew
+    float leapt[3] = {}, leap[3] = {}; // where its newest were first beyond the others, and which way
+    double sinceLeap = 1e9;
     float centre(int axis) const { return (low[axis] + high[axis]) * .5f; }
   };
+  // Something that burns, and its way of late (oldest first).
+  struct Burning {
+    burning_props::Prop prop;
+    float velocity[3] = {}, step[3] = {}; // units/s, smoothed; since the last frame
+    float speed = 0;
+    double sinceMoved = 1e9;
+    uint64_t fire = 0; // its fire's group
+    struct At {
+      float centre[3] = {};
+      double age = 0;
+    };
+    std::vector<At> way;
+  };
+  void moveProps(double seconds);
+  // Whether a sprite at `position` was born at it (beside its way, or risen
+  // from there): how far beside the middle of it, squared; negative if not.
+  static float bornAt(const Burning &burning, const float position[3]);
+  // The one prop of a fire (null: none, or several); of: how many there are.
+  const Burning *propOf(uint64_t group, size_t *of = nullptr) const;
   bool smokeOf(const float position[3]) const; // (m_mutex held)
   float beside(const Fire &fire, const float position[3]) const; // distance to its bounds
   // The same, to where it may be a frame later: its bounds, on along its way.
@@ -472,6 +503,8 @@ private:
   mutable std::mutex m_mutex;
   std::vector<SpriteSource> m_sprites; // this frame's
   std::vector<Fire> m_fires;
+  std::vector<burning_props::Prop> m_noted;
+  std::vector<Burning> m_props;
   uint32_t m_taken = 0;     // of them
   struct Passed {
     float position[3] = {}, reach = 0;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "burning_props.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -61,6 +63,7 @@ struct Snapshot {
   bool styles = false;  // style[] was sampled
   float style[128] = {}; // IVEngineClient::LightStyleValue (1 normal, 0 off)
   std::vector<Light> dlights, projected;
+  std::vector<burning_props::Prop> burning; // GMod
 };
 
 // Whether lightstyle values are sampled: the BSP world then submits the
