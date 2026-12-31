@@ -408,6 +408,124 @@ int main() {
         }
       }
     }
+    // A barrel that catches fire where it stands: its first sprites spread over
+    // it, one here and one there, and rise. That is no flight.
+    for (const float fps : {30.f, 60.f, 144.f})
+      for (uint32_t seed = 1; seed <= 20; ++seed) {
+        FireTracker barrel;
+        const float dt = 1 / fps;
+        uint32_t state = seed * 7919;
+        const auto random = [&] { return float((state = state * 1664525 + 1013904223) >> 16 & 0x7fff) / 32767; };
+        std::vector<std::pair<double, std::array<float, 3>>> born;
+        int count = 0;
+        for (double time = 0; time < 2; time += dt) {
+          for (; count < 1 + time * 180; ++count)
+            born.push_back({time, {random() * 28 - 14, random() * 28 - 14, count ? random() * 45 : 2}});
+          born.erase(std::remove_if(born.begin(), born.end(), [&](const auto &b) { return time - b.first > .8; }), born.end());
+          std::vector<SpriteSource> sprites;
+          for (const auto &b : born)
+            sprites.push_back({{b.second[0], b.second[1], b.second[2] + float(time - b.first) * 60}, 4 + float(time - b.first) * 8,
+                               std::min(.1f + float(time - b.first) * 4, 1.f), true});
+          barrel.noteFlames(sprites);
+          for (const auto &f : barrel.update(dt, Camera{})) {
+            float nearest = 1e9f;
+            for (const auto &p : sprites)
+              nearest = std::min(nearest, std::hypot(f.position[0] - p.position[0], f.position[1] - p.position[1], f.position[2] - p.position[2]));
+            if (nearest > 20 || std::hypot(f.velocity[0], f.velocity[1], f.velocity[2]) > 60) {
+              std::fprintf(stderr, "%.0f fps, seed %u, %.3f s: a flame %.0f units from its sprites, at %.0f units/s\n", fps, seed, time,
+                           nearest, std::hypot(f.velocity[0], f.velocity[1], f.velocity[2]));
+              require(false, "A fire that began was taken for a thrown one");
+            }
+          }
+        }
+      }
+    // The same, told where the props are: right from the first frame, whatever
+    // they do. One is alight as it flies, turns, stops and goes on; `pile`:
+    // two others burn where it starts, and stay one fire that does not move.
+    for (const float fps : {20.f, 60.f, 144.f})
+      for (const float speed : {150.f, 400.f, 1500.f, 3500.f})
+        for (const bool pile : {false, true}) {
+          FireTracker told;
+          const float dt = 1 / fps;
+          std::vector<std::pair<double, std::array<float, 3>>> born;
+          float x = 0, y = 0;
+          int count = 0, turned = 0;
+          uint64_t own = 0;
+          double lastTurn = 0;
+          for (int step = 0; step * dt < 4; ++step) {
+            const double time = step * dt;
+            const float begins = pile ? 1 : 0, lasts = std::min(1.f, 1400 / speed);
+            const float vx = time >= begins && time < begins + lasts ? speed : 0.f;
+            const float vy = time > 3 && time < 3 + lasts ? speed : 0.f;
+            const int leg = vx > 0 ? 1 : vy > 0 ? 2 : 0;
+            if (leg != turned)
+              turned = leg, lastTurn = time;
+            x += vx * dt, y += vy * dt;
+            for (; count < 1 + time * 180; ++count) {
+              const float ox = float(count * 7 % 29) - 14, oy = float(count * 11 % 29) - 14, oz = float(count * 13 % 41) - 20;
+              born.push_back({time, {x + ox, y + oy, oz}});
+              if (pile)
+                born.push_back({time, {ox + 45, oy, oz}}), born.push_back({time, {ox, oy + 45, oz}});
+            }
+            born.erase(std::remove_if(born.begin(), born.end(), [&](const auto &b) { return time - b.first > .8; }), born.end());
+            std::vector<SpriteSource> sprites;
+            for (const auto &b : born)
+              sprites.push_back({{b.second[0], b.second[1], b.second[2] + float(time - b.first) * 60}, 4 + float(time - b.first) * 8,
+                                 std::min(.1f + float(time - b.first) * 4, 1.f), true});
+            std::vector<proxy::burning_props::Prop> props = {{1, {x, y, 0}, {16, 16, 20}}};
+            if (pile)
+              props.push_back({2, {45, 0, 0}, {16, 16, 20}}), props.push_back({3, {0, 45, 0}, {16, 16, 20}});
+            const bool replaced = told.noteFlames(sprites);
+            told.noteProps(props);
+            Camera beside; // (it follows: fires far away are the engine's)
+            beside.eye[0] = x * .5f, beside.eye[1] = y * .5f;
+            const auto out = told.update(dt, beside);
+            if (!replaced && time >= .15)
+              std::fprintf(stderr, "%.0f fps, %.0f units/s, %s, %.3f s: drawn\n", fps, speed, pile ? "of a pile" : "alone", time);
+            require(replaced || time < .15, "A fire whose prop is known was the engine's again");
+            // (Its speed is known once it moved for a few frames.)
+            if (time - lastTurn < .15 + 2 * dt)
+              continue;
+            float nearest = 1e9f;
+            for (const auto &f : out) {
+              const float lead = std::min(FireSettings{}.leadSeconds, FireSettings{}.farthestLead / std::max(speed, 1.f));
+              const float d = std::hypot(f.position[0] - x - vx * lead, f.position[1] - y - vy * lead);
+              const float home = pile ? std::hypot(f.position[0] - 15, f.position[1] - 15) : 1e9f;
+              if (d < nearest)
+                nearest = d, own = f.group;
+              if (std::min(d, home) > 75) {
+                std::fprintf(stderr, "%.0f fps, %.0f units/s, %s, %.3f s: a flame %.0f units from its prop\n", fps, speed,
+                             pile ? "of a pile" : "alone", time, std::min(d, home));
+                require(false, "A fire was not at its prop");
+              }
+            }
+            if (nearest > 45) {
+              std::fprintf(stderr, "%.0f fps, %.0f units/s, %s, %.3f s: the nearest flame %.0f units off\n", fps, speed,
+                           pile ? "of a pile" : "alone", time, nearest);
+              require(false, "A prop that burns had no fire");
+            }
+            require(told.status().size() <= (pile ? 2 : 1), "One prop's fire was several");
+          }
+        }
+    // Out of view it goes along with its prop.
+    {
+      FireTracker unseen;
+      std::vector<SpriteSource> sprites;
+      for (int i = 0; i < 30; ++i)
+        sprites.push_back({{500 + float(i % 6) * 5 - 12, float(i % 5) * 5 - 10, float(i % 7) * 6 - 18}, 10, .8f});
+      Camera camera;
+      camera.forward[0] = 1, camera.cosHalfAngle = .7f;
+      float x = 500;
+      for (int step = 0; step < 60; ++step)
+        unseen.noteFlames(sprites), unseen.noteProps({{1, {x, 0, 0}, {16, 16, 20}}}), unseen.update(.016, camera);
+      camera.forward[0] = -1;
+      std::vector<FlameSource> out;
+      for (int step = 0; step < 60; ++step)
+        x += 4, unseen.noteProps({{1, {x, 0, 0}, {16, 16, 20}}}), out = unseen.update(.016, camera);
+      require(!out.empty(), "A fire out of view went out");
+      for (const auto &f : out)
+        require(std::fabs(f.position[0] - x) < 60, "A fire out of view did not go along with its prop");
+    }
     // Another fire that burns near a thrown one's way, too far to be taken,
     // is drawn all the same.
     FireSettings one;

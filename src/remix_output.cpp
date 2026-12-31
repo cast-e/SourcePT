@@ -11845,6 +11845,7 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
       physics.emit(sources.data(), uint32_t(sources.size()));
   }
   if (fires && view && projection) {
+    g_fires.noteProps(lights ? lights->burning : std::vector<burning_props::Prop>{});
     const auto flames = g_fires.update(g_frameIntervalMs / 1000, camera);
     std::vector<remixapi_VolumeSourceEXT> sources;
     for (const auto &f : flames) {

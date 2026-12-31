@@ -730,8 +730,11 @@ void sample() {
     std::sort(snapshot->projected.begin(), snapshot->projected.end(),
               [](const Light &a, const Light &b) { return a.hash < b.hash; });
   }
+#ifdef PROXY_GAME_GMOD
+  burning_props::sample(snapshot->burning);
+#endif
   ++g_samples;
-  if (g_published && g_published->styles == snapshot->styles &&
+  if (g_published && g_published->burning == snapshot->burning && g_published->styles == snapshot->styles &&
       std::memcmp(g_published->style, snapshot->style, sizeof(snapshot->style)) == 0 &&
       sameLights(g_published->dlights, snapshot->dlights) && sameLights(g_published->projected, snapshot->projected))
     return;
