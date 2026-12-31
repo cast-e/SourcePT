@@ -202,7 +202,8 @@ std::filesystem::path lightsDirectory() {
 }
 
 // ---- the wrapper's options ----
-// "openremix-wrapper-options 1", then a line per option: name value.
+// "openremix-wrapper-options 2", then a line per option: name value. (1: written
+// while the smoke was near black by default; that colour is the default's now.)
 std::atomic<bool> g_particleLights{false}; // off until the tab turns them on
 // Materials: the PBR conversion, and a roughness and a metallic for all of it
 // (in hundredths; the sliders' values are kept while their overrides are off).
@@ -245,9 +246,9 @@ EffectOption g_effects[kEffectOptions] = {
      "Props, people, the player, explosions and shots move smoke and fire; 0: nothing does.", 1, 4},
     {"flow_collide", FLOW_KEY("collision"), "Smoke meets walls", "Keep the smoke out of the walls, floors and props near it.", 1, 0},
     {"flow_smoke_thickness", FLOW_KEY("smokeDensity"), "Smoke thickness", "Of explosions and fires.", 3.5f, 10},
-    {"flow_smoke_red", FLOW_KEY("smokeColor.r"), nullptr, nullptr, .06f, 1},
-    {"flow_smoke_green", FLOW_KEY("smokeColor.g"), nullptr, nullptr, .06f, 1},
-    {"flow_smoke_blue", FLOW_KEY("smokeColor.b"), nullptr, nullptr, .06f, 1},
+    {"flow_smoke_red", FLOW_KEY("smokeColor.r"), nullptr, nullptr, .15f, 1},
+    {"flow_smoke_green", FLOW_KEY("smokeColor.g"), nullptr, nullptr, .15f, 1},
+    {"flow_smoke_blue", FLOW_KEY("smokeColor.b"), nullptr, nullptr, .15f, 1},
     {"flow_steam_thickness", FLOW_KEY("vapour.density"), "Steam thickness", nullptr, 3, 10},
     {"flow_fire_heat", FLOW_KEY("fire.glow"), "Flame heat", "How hot flames look: dim red to bright yellow.", 1.15f, 2},
     {"flow_fire_brightness", FLOW_KEY("emissionScale"), "Fire brightness", nullptr, 40, 200},
@@ -287,10 +288,12 @@ void readOptions() {
     if (!f)
       return;
     char line[256], name[64];
-    int value = 0;
+    int value = 0, version = 2;
     while (std::fgets(line, sizeof(line), f))
       if (std::sscanf(line, "%63s %d", name, &value) != 2)
         continue;
+      else if (std::strcmp(name, "openremix-wrapper-options") == 0)
+        version = value;
       else if (std::strcmp(name, "particle_lights") == 0)
         g_particleLights = value != 0;
       else if (std::strcmp(name, "to_pbr") == 0)
@@ -308,6 +311,9 @@ void readOptions() {
           if (std::strcmp(name, option.name) == 0)
             option.value = option.clamped(value);
     std::fclose(f);
+    if (version < 2 && g_effects[kSmokeRed].value == 6 && g_effects[kSmokeGreen].value == 6 && g_effects[kSmokeBlue].value == 6)
+      for (int i = kSmokeRed; i <= kSmokeBlue; ++i)
+        g_effects[i].value = g_effects[i].initial();
   });
 }
 bool saveOptions() {
@@ -318,7 +324,7 @@ bool saveOptions() {
   if (!f)
     return false;
   std::fprintf(f,
-               "openremix-wrapper-options 1\nparticle_lights %d\nto_pbr %d\nroughness_override %d\nroughness %d\n"
+               "openremix-wrapper-options 2\nparticle_lights %d\nto_pbr %d\nroughness_override %d\nroughness %d\n"
                "metallic_override %d\nmetallic %d\n",
                g_particleLights.load() ? 1 : 0, g_toPbr.load() ? 1 : 0, g_roughnessOverride.load() ? 1 : 0,
                g_roughness.load(), g_metallicOverride.load() ? 1 : 0, g_metallic.load());
