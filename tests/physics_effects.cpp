@@ -68,6 +68,29 @@ int main() {
     require(t.confirmed() == 1, "The count was wrong");
   }
   {
+    // Smoke drawn in the frame a grenade starts, before it is known: its own
+    // once the frame is updated, and other smoke, or a muzzle flash's, is not.
+    ExplosionTracker t;
+    const float beside[3] = {60, 0, 40}, away[3] = {900, 0, 40};
+    uint64_t group = 1;
+    require(!t.pending() && !t.startedAt(beside, group) && !group, "Smoke with nothing around it was an explosion's");
+    sprite(t, 30);
+    require(t.pending(), "An explosion's sprite did not count as pending");
+    const auto out = t.update(1, .016, {light(7, 0, 300)});
+    require(out.size() == 1 && t.startedAt(beside, group) && group == out[0].group,
+            "An explosion's first smoke was not its own");
+    require(!t.startedAt(away, group), "Smoke far from an explosion was taken");
+    // Its fire alone, not confirmed yet: the smoke goes with it.
+    ExplosionTracker u;
+    sprite(u, 30);
+    require(u.update(1, .016, {}).empty() && u.startedAt(beside, group) && !group, "Smoke stayed where the fire was taken");
+    u.update(2, .016, {});
+    require(!u.startedAt(beside, group), "Smoke was taken a frame after the fire was gone");
+    ExplosionTracker m;
+    m.update(1, .016, {light(3, 0, 250, 1, .75f, .25f)});
+    require(!m.startedAt(beside, group), "A muzzle flash's smoke was taken");
+  }
+  {
     // A muzzle flash: a warm, wide dlight with no explosion material.
     ExplosionTracker t;
     t.update(1, .016, {light(3, 0, 250, 1, .75f, .25f)});
