@@ -293,6 +293,14 @@ public:
   // explosion confirmed near `position` within groupSeconds (within twice
   // its radius): 0 when there is none.
   uint64_t groupAt(const float position[3]) const;
+  // After an update: whether smoke at `position` in that frame's draws is an
+  // explosion's own, though it was drawn before the explosion was known: one
+  // confirmed by now (`group`: its group), or one whose fire was drawn in
+  // the frame (materialReach; `group`: 0 until it is confirmed).
+  bool startedAt(const float position[3], uint64_t &group) const;
+  // Whether something may be confirmed at the next update without a dlight
+  // this frame: candidates, clusters and this frame's draws.
+  bool pending() const;
   // Whether any explosion's group is live (groupSeconds since it was confirmed).
   bool active() const;
   // Whether the runtime lights this dlight (it lights an explosion).
@@ -331,6 +339,7 @@ private:
   Settings m_settings;
   mutable std::mutex m_mutex;
   std::vector<Note> m_notes;            // this frame's material draws
+  std::vector<Note> m_drawn;            // those of the frame last updated (startedAt)
   std::vector<uint64_t> m_previous;     // last frame's dlights
   std::vector<Candidate> m_candidates;
   std::vector<Cluster> m_clusters;

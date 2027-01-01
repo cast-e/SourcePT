@@ -582,6 +582,21 @@ uint64_t ExplosionTracker::groupAt(const float position[3]) const {
   return 0;
 }
 
+bool ExplosionTracker::startedAt(const float position[3], uint64_t &group) const {
+  if ((group = groupAt(position)))
+    return true;
+  std::lock_guard<std::mutex> lock(m_mutex);
+  for (const auto &n : m_drawn)
+    if (distanceSquared(n.position, position) < m_settings.materialReach * m_settings.materialReach)
+      return true;
+  return false;
+}
+
+bool ExplosionTracker::pending() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return !m_candidates.empty() || !m_clusters.empty() || !m_notes.empty();
+}
+
 bool ExplosionTracker::active() const {
   std::lock_guard<std::mutex> lock(m_mutex);
   for (const auto &r : m_recent)
@@ -619,6 +634,7 @@ std::vector<Explosion> ExplosionTracker::update(uint64_t frame, double seconds, 
   std::vector<Explosion> out;
   const auto &s = m_settings;
   char line[256];
+  m_drawn = m_notes;
   auto confirm = [&](const float position[3], float radius, uint64_t light, const char *why) {
     Explosion e;
     std::copy(position, position + 3, e.position);

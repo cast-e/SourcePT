@@ -2609,6 +2609,8 @@ struct Instance {
   // A detail sprite drawn as the engine lit it (onDraw): a raster-only
   // overlay with the draw's depth state.
   bool detail = false;
+  // Smoke that may be a starting explosion's (g_blastSmoke's id; 0: not).
+  uint64_t blastSmoke = 0;
   // What its pixel shader does beyond texture x colour, for the runtime's
   // sprite overlays (remixapi_InstanceInfoSpriteEXT flags; 0: nothing).
   uint32_t spriteFlags = 0;
@@ -6525,6 +6527,26 @@ void queueVolumeSources(const std::vector<physics_effects::SpriteSource> &sprite
   }
 }
 
+// Smoke and embers drawn where no explosion was known: one that starts in this
+// frame is only known at Present, after all its draws, and its first smoke
+// stood there for a frame as the engine's dark puff. The draws' instances
+// (Instance::blastSmoke) go at Present if it is so (trackExplosions).
+struct BlastSmoke {
+  uint64_t id;
+  float position[3];
+  bool fire;
+  std::vector<physics_effects::SpriteSource> sprites;
+};
+std::vector<BlastSmoke> g_blastSmoke; // g_volumeSourceLock
+uint64_t noteBlastSmoke(const float position[3], bool fire, std::vector<physics_effects::SpriteSource> sprites) {
+  static uint64_t next = 1;
+  std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+  if (g_blastSmoke.size() >= 128)
+    return 0;
+  g_blastSmoke.push_back({next, {position[0], position[1], position[2]}, fire, std::move(sprites)});
+  return next++;
+}
+
 bool particleShader(const char *shader) {
   return nameStarts(shader, "spritecard") || nameStarts(shader, "splinecard") || nameStarts(shader, "sprite") ||
          nameStarts(shader, "particlesphere");
@@ -6848,6 +6870,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
   particles::Result result;
   const char *failure = "";
   ParticleOutcome outcome = kParticleFailed;
+  uint64_t blastSmoke = 0; // Instance::blastSmoke
   bool premultiplied = false, built = false;
   remixapi_MeshHandle mesh = nullptr;
   const bool additive = d.blend && d.dstBlend == D3DBLEND_ONE;
@@ -7082,6 +7105,16 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
           outcome = kParticleReplaced;
           break;
         }
+        // Perhaps one that starts in this frame (trackExplosions).
+        if (physicsExports().emit && (fire || extent <= 1.5f * physics_effects::kFogRadius)) {
+          const auto lights = engine_lights::current();
+          if ((lights && !lights->dlights.empty()) || g_explosions.pending()) {
+            const bool usesAlpha = !d.blend || d.srcBlend == D3DBLEND_SRCALPHA || premultiplied;
+            blastSmoke = noteBlastSmoke(world, fire,
+                                             physics_effects::spriteSources(expanded.data(), count, cameraToWorld,
+                                                                            float(result.gain), fire, usesAlpha));
+          }
+        }
       }
     }
     // The ring where something struck water: waves in the runtime's water. The
@@ -7227,6 +7260,7 @@ bool submitParticles(const Draw &d, ParticleKind kind, uint64_t viewKey, const f
 
     Instance inst;
     inst.mesh = mesh;
+    inst.blastSmoke = blastSmoke;
     inst.texture0 = d.texture0;
     if (d.texture0Target && screenSlot(d.texture0) < 0)
       d3d::requestTargetContents(d.texture0);
@@ -11745,6 +11779,55 @@ void serviceBlood(const PhysicsExports &physics, bool offered, bool canvases, co
   }
 }
 
+// Each Present, before the frame's instances are submitted: the explosions of
+// this frame, and out go the engine's sprites of their smoke that were drawn
+// before they were known (BlastSmoke), volume sources in their place. Once a
+// frame; servicePhysicsEffects takes the explosions.
+std::vector<physics_effects::Explosion> g_confirmedExplosions;
+bool g_explosionsTracked = false;
+void trackExplosions(const engine_lights::Snapshot *lights) {
+  if (g_explosionsTracked || !physicsExports().create)
+    return;
+  g_explosionsTracked = true;
+  std::vector<physics_effects::DLightSample> samples;
+  if (lights)
+    for (const auto &d : lights->dlights) {
+      physics_effects::DLightSample sample;
+      sample.hash = d.hash;
+      std::memcpy(sample.position, d.position, 12);
+      sample.radius = d.radius;
+      std::memcpy(sample.color, d.color, 12);
+      samples.push_back(sample);
+    }
+  g_confirmedExplosions = g_explosions.update(g_frame, g_frameIntervalMs / 1000, samples);
+  std::vector<BlastSmoke> waiting;
+  {
+    std::lock_guard<std::mutex> lock(g_volumeSourceLock);
+    waiting.swap(g_blastSmoke);
+    // The fire it was drawn with, before it had a group.
+    if (!g_confirmedExplosions.empty())
+      for (auto &v : g_volumeSources)
+        if (!v.group) {
+          const float at[3] = {v.position.x, v.position.y, v.position.z};
+          v.group = g_explosions.groupAt(at);
+        }
+  }
+  if (!flowReplacing())
+    return;
+  std::unordered_set<uint64_t> taken;
+  for (const auto &smoke : waiting) {
+    uint64_t group = 0;
+    if (!g_explosions.startedAt(smoke.position, group))
+      continue;
+    queueVolumeSources(smoke.sprites, smoke.fire, group);
+    taken.insert(smoke.id);
+  }
+  if (!taken.empty())
+    g_instances.erase(std::remove_if(g_instances.begin(), g_instances.end(),
+                                     [&](const Instance &i) { return i.blastSmoke && taken.count(i.blastSmoke); }),
+                      g_instances.end());
+}
+
 // Each Present, with the frame's engine lights: the explosions the tracker
 // confirms become the runtime's (CreateExplosionEXT). The request file
 // shaderapi_proxy_physics.request writes the tracker's last decisions to
@@ -11862,17 +11945,10 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
     if (!sources.empty())
       physics.emit(sources.data(), uint32_t(sources.size()));
   }
-  std::vector<physics_effects::DLightSample> samples;
-  if (lights)
-    for (const auto &d : lights->dlights) {
-      physics_effects::DLightSample sample;
-      sample.hash = d.hash;
-      std::memcpy(sample.position, d.position, 12);
-      sample.radius = d.radius;
-      std::memcpy(sample.color, d.color, 12);
-      samples.push_back(sample);
-    }
-  const auto confirmed = g_explosions.update(g_frame, g_frameIntervalMs / 1000, samples);
+  trackExplosions(lights); // (unless the frame's submission has)
+  g_explosionsTracked = false;
+  const auto confirmed = std::move(g_confirmedExplosions);
+  g_confirmedExplosions.clear();
   {
     std::lock_guard<std::mutex> lock(g_volumeSourceLock);
     if (active && physics.emit && !g_volumeSources.empty() &&
@@ -11916,7 +11992,7 @@ void servicePhysicsEffects(const engine_lights::Snapshot *lights, const float *v
             g_bloodReplaced.load() ? "the runtime's" : "the engine's", int(physics.splatter && physics.splatterState && physics.clearSplatters),
             int((caps.flags & REMIXAPI_PHYSICS_SPLATTERS_EXT) != 0), g_blood.size(), static_cast<unsigned long long>(g_bloodHits),
             static_cast<unsigned long long>(g_bloodRefused), g_bloodPending.size(), g_bloodPagePictures.load());
-    for (const auto &d : samples)
+    for (const auto &d : lights ? lights->dlights : std::vector<engine_lights::Light>{})
       fprintf(out, "  dlight %016llX at (%.0f %.0f %.0f) radius %.0f colour %.2f %.2f %.2f%s\n",
               static_cast<unsigned long long>(d.hash), d.position[0], d.position[1], d.position[2], d.radius,
               d.color[0], d.color[1], d.color[2], g_explosions.replacedLight(d.hash) ? " (the runtime's)" : "");
@@ -12472,6 +12548,7 @@ void onPresent() {
       }
     }
     const bool skyBackdrop = bsp::skyBackdrop();
+    trackExplosions(engine_lights::current().get());
     for (const auto &inst : g_instances)
       if (inst.stencilRole == kStencilInside && inst.depthTest && roles[inst.view] == Role::ViewModel &&
           g_stencilGroups[inst.stencilGroup].glassSources)
